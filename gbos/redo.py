@@ -29,10 +29,18 @@ marker, in the order the markers appear, and discard everything else. Undo is
 not needed for redo-logged pages -- a page image in the log is the whole page,
 so replay is idempotent and order-preserving.
 
-What this deliberately does NOT do: checkpointing. The log grows without bound
-and is only truncated by an explicit compact(). Saying that plainly is cheaper
-than pretending a bounded log exists. Checkpointing is the next layer and it is
-listed as zero in the README.
+Checkpointing (added with L7): a checkpoint says "every page image up to record
+offset N is durable in the data file". Only then may the log be truncated to
+that point -- and only then, because before the data pages are synced the log
+records ARE the only copy of those pages. Truncating first is how a crash
+turns a durable commit into a missing row.
+
+    record:  u32 len=0xFFFFFFFF | u32 crc | u32 xid(=0) | u64 offset
+             a checkpoint names the byte offset in THIS file that replay may
+             start from. A file with no checkpoint replays from the beginning.
+
+Truncation keeps the checkpoint record itself and everything after it, and
+rewrites the survivors' contiguously, so the file stays one parseable log.
 """
 import os
 import struct
@@ -43,6 +51,8 @@ VERSION = 1
 HDR = struct.Struct("<4sI")
 REC = struct.Struct("<III")          # crc, xid, pid
 COMMIT_LEN = 0
+CKPT_LEN = 0xFFFFFFFF
+CKPT = struct.Struct("<IQ")
 
 
 class RedoLog:
@@ -100,7 +110,8 @@ class RedoLog:
         point of the tear is how a test can tell "clean end" from "the file was
         cut", which are the same bytes to a naive reader.
         """
-        self.f.seek(HDR.size)
+        start = self.last_checkpoint()
+        self.f.seek(start)
         raw = self.f.read()
         off = 0
         torn = None
@@ -154,12 +165,75 @@ class RedoLog:
             total += 1
         return total, sorted(applied_xids), getattr(self, "torn_at", None)
 
-    def compact(self, keep_xid_from=None):
-        """Truncate the log after a checkpoint. Not wired into the engine yet --
-        a checkpoint is "data pages are durable up to here", and until that is
-        implemented, truncating would delete records that are the only copy."""
-        raise NotImplementedError(
-            "compaction needs a checkpoint; there is no checkpoint yet")
+    def checkpoint(self):
+        """Mark the current end of the log as replayable-from-nothing.
+
+        Caller contract, and it is the whole safety argument: every page this
+        log mentions must already be fsynced to the data file. The engine does
+        that by syncing the page store first (see MVCCEngine.checkpoint), and
+        the marker is written only after.
+        """
+        off = self.f.seek(0, os.SEEK_END)
+        crc = zlib.crc32(struct.pack("<Q", off))
+        rec = struct.pack("<I", CKPT_LEN) + struct.pack("<I", crc & 0xFFFFFFFF) \
+            + struct.pack("<I", 0) + struct.pack("<Q", off)
+        self.f.write(rec)
+        if self.fsync:
+            self.f.flush()
+            os.fsync(self.f.fileno())
+        self.f.flush()
+        return off
+
+    def last_checkpoint(self):
+        """Byte offset the log may be replayed from, or HDR.size.
+
+        Scanned to the end rather than cached, because the file is the truth:
+        a checkpoint written by a previous process is not in this one's memory.
+        """
+        start = HDR.size
+        self.f.seek(HDR.size)
+        raw = self.f.read()
+        off = 0
+        while off + 4 <= len(raw):
+            rlen, = struct.unpack_from("<I", raw, off)
+            if rlen == CKPT_LEN:
+                if off + 4 + CKPT.size > len(raw):
+                    break
+                crc, _xid, tgt = struct.unpack_from("<IIQ", raw, off + 4)
+                if (zlib.crc32(struct.pack("<Q", tgt)) & 0xFFFFFFFF) == crc:
+                    start = tgt
+                off += 4 + CKPT.size
+                continue
+            if rlen == COMMIT_LEN:
+                off += 4 + REC.size
+                continue
+            off += 4 + rlen
+        return start
+
+    def truncate_to_checkpoint(self):
+        """Rewrite the file so replay starts at its first record.
+
+        The data pages are already durable (the caller guaranteed it), so the
+        records before the last checkpoint are dead weight. The replacement file
+        is built beside the original and renamed over it: a crash mid-truncate
+        must not leave half a log, and os.replace is atomic on this filesystem.
+        """
+        start = self.last_checkpoint()
+        if start <= HDR.size:
+            return 0
+        self.f.seek(start)
+        keep = self.f.read()
+        tmp = self.path + ".tmp"
+        with open(tmp, "wb") as out:
+            out.write(HDR.pack(MAGIC, VERSION))
+            out.write(keep)
+            out.flush()
+            os.fsync(out.fileno())
+        self.f.close()
+        os.replace(tmp, self.path)
+        self.f = open(self.path, "r+b")
+        self.bytes = os.path.getsize(self.path)
+        return start
 
     def close(self):
         try:

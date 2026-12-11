@@ -139,6 +139,15 @@ class Heap:
         self.np = self.store.npages()
         return pid
 
+    def live_records(self):
+        """Count of live slots across every page. Exposed so a test can assert
+        that gc returned bytes to the page rather than merely shortening a
+        chain of pointers."""
+        total = 0
+        for pid in range(self._start, self.store.npages()):
+            total += self._page(pid).live()
+        return total
+
     def insert(self, rec):
         last = self._last_page_id()
         if last >= self._start:

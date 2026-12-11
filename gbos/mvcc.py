@@ -48,6 +48,16 @@ HDR = struct.Struct("<BIIIHH")     # flags, xmin, xmax, nxt_page, nxt_slot, klen
 NXT = struct.Struct("<IH")
 
 
+class DeadlockError(Exception):
+    """A wait-for cycle. Aborted rather than waited out: with no scheduler,
+    waiting is a hang."""
+
+
+class LockConflict(Exception):
+    """Another transaction holds this row. Not an error in the data, an answer
+    about who owns it."""
+
+
 class SerializationError(Exception):
     """Two writers touched the same key and the second one's view no longer
     matched reality. Raising is the point: the alternative is to overwrite and
@@ -87,6 +97,95 @@ class ReadView:
             self.xmax, sorted(self.active), self.owner)
 
 
+class LockManager:
+    """Row locks, keyed the way the index is keyed.
+
+    Why this is needed at all, given that MVCC already shows each writer a
+    consistent past: two transactions that both read a value and then both
+    write it produce two versions, and the second one wins by being newer.
+    Nothing errors. That is a lost update, and no amount of versioning prevents
+    it -- only a lock does, because the decision to write has to be made against
+    what the writer SAW, not against what is on the page.
+
+    What is here and what is not:
+
+      now      exclusive write locks, held to commit, deadlock DETECTION by
+               wait-for cycle (abort the youngest instead of hanging)
+      not yet  shared read locks, lock escalation, lock timeouts
+      not yet  anything that would make a reader wait -- under snapshot
+               isolation readers never block, which is the whole benefit
+
+    The deadlock rule is worth stating because a manager that only waits is
+    worse than none: two transactions holding one lock each and waiting for the
+    other is indistinguishable from a hang, and a hang on Windows is a process
+    the operator has to kill by hand.
+    """
+
+    def __init__(self):
+        self.holders = {}          # key_id -> xid
+        self.waiting = {}          # xid -> key_id it is blocked on
+        self.waits = 0
+        self.conflicts = 0
+        self.deadlocks = 0
+
+    def acquire(self, xid, kid, active):
+        """Take the write lock on kid, or refuse with the holder named.
+
+        `active` is the set of live xids. It is not needed to detect a cycle --
+        that is what `waiting` is for -- but it is what lets the refusal say
+        whether the holder is still alive. A lock held by a dead xid is a leak,
+        and a leak is indistinguishable from contention until it is named.
+        """
+        holder = self.holders.get(kid)
+        if holder is None or holder == xid:
+            self.holders[kid] = xid
+            self.waiting.pop(xid, None)
+            return True
+        self.conflicts += 1
+        # No blocking. Blocking is a scheduler and there is no scheduler here;
+        # a non-blocking refusal that names the holder is honest and lets the
+        # caller retry or report. But a refusal must still register the WAIT,
+        # or the wait-for graph never contains the edge and a cycle can never
+        # be found -- W5 caught exactly that: the manager raised
+        # LockConflict where the caller was entitled to DeadlockError.
+        self.waiting[xid] = holder
+        if self._would_cycle(xid, holder):
+            self.deadlocks += 1
+            raise DeadlockError(
+                "deadlock: xid %d wants key %d held by xid %d, and that xid "
+                "transitively waits on xid %d" % (xid, kid, holder, xid))
+        self.waits += 1
+        raise LockConflict("key %d is held by xid %d%s"
+                           % (kid, holder,
+                              "" if holder in active else " (not active: leak)"))
+
+    def _would_cycle(self, xid, holder):
+        """Does `holder` wait, directly or transitively, on `xid`?
+
+        The edges are xid -> xid, from `waiting`. An earlier version stored the
+        KEY a transaction waited on instead of the transaction holding it,
+        which made every walk terminate immediately and the deadlock detector
+        never fire. Wrong shape in the graph, no error anywhere.
+        """
+        seen = set()
+        cur = holder
+        while cur is not None and cur not in seen:
+            if cur == xid:
+                return True
+            seen.add(cur)
+            cur = self.waiting.get(cur)
+        return False
+
+    def release_all(self, xid):
+        for kid in [k for k, h in self.holders.items() if h == xid]:
+            del self.holders[kid]
+        self.waiting.pop(xid, None)
+
+    def __repr__(self):
+        return "<LockManager held=%d waiting=%d conflicts=%d>" % (
+            len(self.holders), len(self.waiting), self.conflicts)
+
+
 class Tx:
     __slots__ = ("xid", "view", "done", "_eng")
 
@@ -116,6 +215,8 @@ class MVCCEngine:
         self.index = BTree(self.store, self.pool)
         self.recovered_pages = getattr(self.store, "recovered", 0)
         self._active = set()
+        self._live_views = []
+        self.locks = LockManager()
         self._next_xid = self._load_xid()
         # A restart forgets which xids were in flight. Replaying the committed
         # set from disk is L5 work; for now the honest statement is that xids
@@ -142,6 +243,25 @@ class MVCCEngine:
             self.store.f.flush()
             os.fsync(self.store.f.fileno())
         return (n, xids, torn)
+
+    def checkpoint(self, truncate=True):
+        """Make the data file durable, then declare the log replayable from here.
+
+        The order is the whole point and it cannot be swapped: sync the data
+        pages, THEN write the checkpoint marker, THEN truncate. Truncating on
+        the strength of pages that are still in the OS cache is exactly the
+        crash that loses a committed row -- the log said it was disposable and
+        the data file never received it.
+
+        Returns (pages_synced_at, bytes_truncated).
+        """
+        self.store.f.flush()
+        os.fsync(self.store.f.fileno())
+        if self.log is None:
+            return (0, 0)
+        off = self.log.checkpoint()
+        gone = self.log.truncate_to_checkpoint() if truncate else 0
+        return (off, gone)
 
     def _log_page(self, pid, body):
         if self.log is not None and self._log_xid is not None:
@@ -179,8 +299,17 @@ class MVCCEngine:
         self._save_xid(self._next_xid)
         view = ReadView(xid, set(self._active), xid)
         self._active.add(xid)
+        self._live_views.append(view)
         self.store.begin_txn(xid)
         return Tx(xid, view, self)
+
+    def _retire_view(self, tx):
+        """A finished transaction's view must stop holding the horizon down, or
+        garbage collection waits forever on a snapshot nobody will read again."""
+        try:
+            self._live_views.remove(tx.view)
+        except ValueError:
+            pass
 
     def _use(self, tx):
         """Every page write while this txn is live must be attributed to it, or
@@ -205,6 +334,8 @@ class MVCCEngine:
         self.store.commit(tx.xid)
         self.pool.xid = None
         self._log_xid = None
+        self.locks.release_all(tx.xid)
+        self._retire_view(tx)
         self._active.discard(tx.xid)
         self._committed.add(tx.xid)
         tx.done = True
@@ -215,6 +346,8 @@ class MVCCEngine:
         self.pool.xid = tx.xid
         n = self.store.rollback(tx.xid)
         self.pool.xid = None
+        self.locks.release_all(tx.xid)
+        self._retire_view(tx)
         self._active.discard(tx.xid)
         tx.done = True
 
@@ -307,6 +440,7 @@ class MVCCEngine:
             raise RuntimeError("transaction already closed")
         self._use(tx)
         kid = self._key_id(key)
+        self.locks.acquire(tx.xid, kid, self._active)
         head = self.index.search(kid)
         if head is None:
             rid = self.heap.insert(self._enc(tx.xid, 0, key, value))
@@ -365,6 +499,7 @@ class MVCCEngine:
             raise RuntimeError("transaction already closed")
         self._use(tx)
         kid = self._key_id(key)
+        self.locks.acquire(tx.xid, kid, self._active)
         head = self.index.search(kid)
         if head is None:
             return False
@@ -398,6 +533,84 @@ class MVCCEngine:
                     rows[v["key"]] = v
         for k in sorted(rows):
             yield k, rows[k]["value"]
+
+    # --------------------------------------------------------------------- gc
+    def gc(self, horizon=None):
+        """Reclaim versions no snapshot can ever see again.
+
+        The rule, and it is the only safe one without a transaction table that
+        outlives the process: a version may go if
+            its xmax is committed (so the delete really happened, not just
+            marked by a live transaction), AND
+            every live read view has xmax strictly greater than its xmax (so no
+            snapshot that could still want it exists), AND
+            it is not the newest version of its chain -- the newest must stay
+            even when deleted, because that is the record that says "deleted".
+
+        Versions are removed from the MIDDLE of a chain. The index points at the
+        oldest, so the first version may also go; when it does, the index is
+        repointed at the next one with replace_value. Getting that wrong would
+        leave an index pointing at a dead slot, and the key would read as
+        missing rather than wrong -- the quietest possible failure.
+
+        `horizon` overrides the computed one, for a test that wants to reclaim
+        while a deliberately-old view is open and see that it is refused.
+        """
+        if horizon is None:
+            horizon = max((v.xmax for v in self._views()), default=None)
+        if horizon is None:
+            horizon = self._next_xid
+        reclaimed_pages = set()
+        freed = 0
+        repointed = 0
+        scanned = 0
+        for kid, head in list(self.index.items()):
+            chain = list(self._versions(head))
+            scanned += len(chain)
+            if len(chain) < 2:
+                # one version: either live, or the tombstone every chain needs
+                continue
+            # Walk from the head and stop at the first version that has to stay.
+            # The first version of a chain is removable exactly like any other;
+            # the only thing that makes it special is that the index points at
+            # it. So compute the new head as "the first survivor", not as
+            # "the next one" -- the next one is frequently dead too, and
+            # pointing the index at a just-killed slot is how the key silently
+            # disappears (G4: chain 6 -> 0, value None).
+            n = len(chain)
+            survivors = []
+            for idx, (rid, v) in enumerate(chain):
+                if idx == n - 1:                 # never reclaim the newest
+                    survivors.append(rid)
+                    continue
+                if v["xmax"] == 0:
+                    survivors.append(rid)
+                    continue
+                if v["xmax"] in self._active:
+                    survivors.append(rid)        # deleter still open
+                    continue
+                if horizon <= v["xmax"]:
+                    survivors.append(rid)        # an open snapshot wants it
+                    continue
+                self.heap.kill(rid)
+                reclaimed_pages.add(rid[0])
+                freed += 1
+            if survivors and survivors[0] != head:
+                self.index.replace_value(kid, survivors[0])
+                repointed += 1
+        if freed:
+            # the pool holds the pages we just edited; flushing them through
+            # put() keeps the checkpoint's "everything is durable" claim true
+            for pid in reclaimed_pages:
+                self.pool.put(pid, bytes(self.pool.get(pid)))
+        return {"reclaimed": freed, "versions": scanned,
+                "heads_repointed": repointed, "horizon": horizon}
+
+    def _views(self):
+        """Every read view that can still return a row. Held here rather than in
+        the ReadView itself: a view is a value, and the set of live ones is the
+        engine's business."""
+        return self._live_views
 
     def chain_len(self, key):
         """How many versions one key carries. Exposed so the test can assert

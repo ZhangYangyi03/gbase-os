@@ -170,6 +170,25 @@ class BTree:
             yield k, v
 
     # --------------------------------------------------------------- insert
+    def replace_value(self, key, rid):
+        """Point an existing key at a different record, in place.
+
+        Garbage collection needs this: it reclaims the oldest version of a chain
+        and the index must then point at the next one. That is a pointer update,
+        not a insert-then-delete, because insert-then-delete would move the key
+        out of the leaf it belongs to and, at a split boundary, change the
+        separator -- i.e. the fix would corrupt the tree it was repairing.
+
+        Returns True if the key was found.
+        """
+        pid, node = self._descend(key)
+        i = bisect.bisect_left(node.keys, key)
+        if i >= len(node.keys) or node.keys[i] != key:
+            return False
+        node.vals[i] = rid
+        self._put(pid, node)
+        return True
+
     def insert(self, key, rid):
         # The root page is never overwritten by a second node. When the root
         # splits, the OLD root stays exactly where it is and becomes the

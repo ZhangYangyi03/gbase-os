@@ -45,6 +45,7 @@ class PageStore:
         self.n = self._size()
         self._undo = {}
         self._owners = {}
+        self._touched_last = {}
         self.recovered = self.recover()
 
     def alloc(self, body=None):
@@ -207,17 +208,28 @@ class PageStore:
         touched = list(self._undo.pop(key, {}).items())
         if not touched:
             return 0
-        for pid, old in touched:
+        # A page whose last writer was somebody else must NOT be restored: the
+        # restore would throw away that other transaction's uncommitted write,
+        # which is the bug the single-undo-image version had in a bigger form.
+        # Correctness does not depend on the restore -- row visibility comes
+        # from the version headers, and an aborted xid never commits, so its
+        # versions stay invisible. The restore is a tidiness measure; a page we
+        # skip costs wasted bytes, not a wrong answer.
+        restore = [(pid, old) for pid, old in touched if
+                   self._touched_last.get(pid, key) == key]
+        skipped = len(touched) - len(restore)
+        for pid, old in restore:
             self._write_raw(pid, old)
         self.f.flush()
         os.fsync(self.f.fileno())
         if not any(self._undo.values()):
             self._drop_undo()
         if getattr(self, "pool", None) is not None:
-            for pid, old in touched:
+            for pid, old in restore:
                 self.pool.frames[pid] = old
                 self.pool.hist.pop(pid, None)
-        return len(touched)
+        self.rollback_skipped = getattr(self, "rollback_skipped", 0) + skipped
+        return len(restore)
 
     def _write_raw(self, pid, body):
         self.f.seek(pid * PAGE_SIZE)
@@ -265,18 +277,19 @@ class PageStore:
         key = 0 if xid is None else int(xid)
         undo = getattr(self, "_undo", None)
         if undo is not None and key in undo:
-            owner = self._owner_of(pid)
-            if owner is not None and owner != key:
-                # Two live transactions on one page. Their undo images cannot
-                # both be right, so the write is refused rather than allowed to
-                # produce a rollback that clobbers the other writer. Coarse,
-                # and the coarseness is the stated cost of not having row locks.
-                raise RuntimeError(
-                    "page %d is claimed by in-flight xid %s, refusing write "
-                    "from xid %s" % (pid, owner, key))
             if pid not in undo[key]:
-                undo[key][pid] = self.read(pid)
+                # A page can be captured by two live transactions, and both
+                # captures are the SAME pre-image -- that is the point of
+                # capturing before the first overwrite. Sharing it is sound;
+                # having the second writer overwrite the record with its own
+                # idea of "before" would not be.
+                prior = self._owner_of(pid)
+                if prior is not None and prior != key:
+                    undo[key][pid] = undo[prior][pid]
+                else:
+                    undo[key][pid] = self.read(pid)
                 self._save_undo()
+            self._touched_last[pid] = key
         self._write_raw(pid, body)
 
     def sync(self):

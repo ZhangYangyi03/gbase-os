@@ -294,3 +294,121 @@ bumped before each transaction starts.
   * no B+tree delete or merge
   * index keys are hashed to int64, and a collision raises rather than being
     resolved -- correct but limiting
+
+## L7-L9: a bounded log, reclaimed versions, and two writers that cannot both win
+
+    gbos/redo.py        + checkpoint marker + truncation
+    gbos/mvcc.py        + gc() + LockManager
+    tools/check_checkpoint.py   5 claims
+    tools/check_gc.py           6 claims
+    tools/check_locks.py        6 claims
+    tools/bench_gc.py           what the two cost
+
+    $ python tools/check_checkpoint.py   5/5 claims hold
+    $ python tools/check_gc.py          6/6 claims hold
+    $ python tools/check_locks.py       6/6 claims hold
+
+Twelve verification scripts now, all green:
+
+    crash_fuzz  bench_l2  _smoke_heap  check_btree  check_engine  crash_pages
+    check_mvcc  check_redo  check_durable  check_checkpoint  check_gc  check_locks
+
+### L7: the checkpoint, and why its order is the whole feature
+
+A checkpoint says "every page image up to here is durable in the data file, so
+the log records may be dropped". The order cannot be swapped:
+
+    sync the data file  ->  write the checkpoint marker  ->  truncate the log
+
+Truncating on the strength of pages that are still in the OS cache is the exact
+crash that loses a committed row: the log said it was disposable and the data
+file never received it. Because that failure is invisible in the common case
+(the OS flushes anyway), it is not tested by outcome -- `check_checkpoint.py` K3
+watches the calls and asserts `data-fsync` precedes `marker`. A test that only
+looked at the rows afterwards would pass in either order.
+
+    K1 truncate then replay   log 168592 -> 28 bytes, 20 rows before and after
+    K2 replay from marker     marker at 168592, replay applied 0 records
+    K3 sync before marker     observed ['data-fsync', 'marker', ...]
+    K4 crash after marker     20 rows after a crash between marker and truncate
+    K5 two checkpoints        21 rows after checkpointing twice
+
+### L8: dead-version garbage collection
+
+The safety rule, and it is the only one that holds without a transaction table
+that outlives the process: a version may be reclaimed if its `xmax` is
+committed, no live read view is older than that `xmax`, and it is not the
+newest version -- the newest must survive even when deleted, because the
+tombstone is what says "deleted". Reclaiming it would bring the row back.
+
+Versions leave the middle of a chain, and the first one may go too. When it
+does, the index has to be repointed. The first version of this code did
+`chain[1]` as the new head, which is dead whenever two adjacent versions are
+both reclaimed -- and the symptom was silent: `G4 chain 6 -> 0, value None`,
+the key simply gone. The fix is to compute the new head as "the first survivor",
+not "the next one".
+
+    G1 chain shrinks       100 updates -> 1 version, value 99, 99 reclaimed
+    G2 newest stays        delete then gc: still absent, tombstone intact
+    G3 old snapshot wins   an open view saw 3 where a new one saw 13, and gc
+                           reclaimed only what that view did not need
+    G4 index repointed     6 -> 1 version, value 5, consistency clean
+    G5 across restart      30 keys x 4 versions, 0 mismatches after reopen
+    G6 space returned      live slots 60 -> 1 (bytes actually left the page)
+
+### L9: row locks, because versioning cannot stop a lost update
+
+Two transactions that read the same value and both write produce two versions
+and the newer one wins. Nothing errors. That is a lost update, and no amount of
+MVCC prevents it: the decision to write has to be made against what the writer
+SAW, not against what is on the page.
+
+    W1 same row conflicts   second writer gets LockConflict, holder named
+    W2 other rows parallel  two txns, two keys, both commit
+    W3 lock released        after commit the next txn takes the lock
+    W4 abort releases       an aborted txn leaks no lock
+    W5 deadlock detected    a wait-for cycle raises DeadlockError, no hang
+    W6 lost update gone     both read 100, one refused, final 60 not 30
+
+W5 found the bug this layer exists to be careful about: a refusal that does not
+record the wait EDGE can never detect a cycle. The first version stored the key
+being waited on instead of the transaction holding it, so every walk terminated
+immediately and the detector never fired -- `LockConflict` where `DeadlockError`
+was owed. With no scheduler behind it, that would have been a caller retrying
+forever.
+
+What is here: exclusive write locks, held to commit, deadlock DETECTION (not
+prevention), no blocking, no shared read locks. Readers never wait, which is
+the point of snapshot isolation -- and it is also why read-write conflicts are
+not prevented, only write-write ones.
+
+### Measured cost
+
+    case                                  seconds
+    gc: 2000 versions of one row           0.0524   reclaimed 1999
+    gc: 300 keys x 4 versions              0.0692   reclaimed 900
+    gc: 300 keys x 12 versions             0.1280   reclaimed 3300
+    checkpoint (median of 5)               0.0015   log 5975224 -> 68 bytes
+
+    log bytes per committed single-row txn: ~12 KB
+
+The log grows by PAGE WRITES, not by rows: a 4 KiB image per touched page. So
+checkpoint frequency, not row count, is what bounds it -- and that is why the
+checkpoint has to be cheap, which at 1.5 ms it is.
+
+gc is O(all versions in the table), because there is no per-key dirty list. At
+these sizes that is microseconds to milliseconds; at a million keys it would be
+the wrong design.
+
+### What is still zero
+
+  * no per-key dirty list, so gc scans the whole table
+  * no shared read locks, no lock escalation, no lock timeout
+  * no blocking wait -- a conflict is a refusal, not a queue
+  * no free-space map: reclaimed slot bytes are live-counted but not reused
+  * no parser, no SQL; the planner still picks a join algorithm by size
+  * no B+tree delete or merge
+  * index keys hash to int64; a collision raises rather than resolving
+  * single process: locks and read views are in-memory and per-process, so two
+    processes on one file are not safe (the page store has no cross-process
+    file lock)

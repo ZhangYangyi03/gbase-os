@@ -19,7 +19,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from gbos.mvcc import MVCCEngine, SerializationError, check_consistency  # noqa: E402
+from gbos.mvcc import (LockConflict, MVCCEngine, SerializationError,  # noqa: E402
+                       check_consistency)
 
 results = []
 
@@ -65,11 +66,16 @@ def c3_lost_update():
     t = e.begin(); e.put(t, "acct", 100); e.commit(t)
     a = e.begin(); e.put(a, "acct", 60)     # a withdraws 40, uncommitted
     b = e.begin()
-    raised = False
+    # Which layer refuses depends on what is checked first, and the order is
+    # deliberate: the row lock fires before the version check, so a caller that
+    # retried would be retrying against a live writer rather than against data
+    # it can never reconcile. Either refusal is correct; a silent overwrite is
+    # the failure. L9 tests the lock in isolation.
+    caught = None
     try:
         e.put(b, "acct", 10)                # b would clobber a's write
-    except SerializationError:
-        raised = True
+    except (SerializationError, LockConflict) as exc:
+        caught = type(exc).__name__
     # b is rolled back by closing it without commit. Note the honest limit:
     # the undo image is process-wide, so an abort takes back the last
     # uncommitted span of the whole process, not just b's writes. Here b wrote
@@ -77,8 +83,8 @@ def c3_lost_update():
     e.abort(b)
     e.commit(a)
     t = e.begin(); final = e.get(t, "acct"); e.commit(t)
-    claim("C3 no lost update", raised and final == 60,
-          "second writer raised=%s, final value %r" % (raised, final))
+    claim("C3 no lost update", caught is not None and final == 60,
+          "second writer refused by %s, final value %r" % (caught, final))
 
 
 def c4_delete_visibility():
