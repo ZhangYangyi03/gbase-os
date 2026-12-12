@@ -146,11 +146,67 @@ class PageStore:
             self._lock = lock
         self.recovered = self.recover()
 
-    def alloc(self, body=None):
-        """Append one page (empty by default) and return its id.
+    def _free_path(self):
+        return self.path + ".free"
 
-        Allocation is the file growing: there is no free-list yet, and a page
-        freed by a delete stays allocated. Stated rather than hidden.
+    def free_list(self):
+        """Page ids handed back by a merge and not yet reallocated.
+
+        Kept in a sidecar file, not in a page, because the page format has no
+        header slot to spare and inventing one would break every file this
+        engine has already written. A sidecar is also the only place it CAN go
+        safely: the list has to be readable before any page is, including page
+        0, and before recovery decides what is valid.
+
+        Append-only, one id per line, rewritten only when an id is taken back.
+        A torn append loses nothing worse than one reusable page -- the file
+        stays consistent and the leak is one page, which is the right failure
+        direction for a free list.
+        """
+        path = self._free_path()
+        if not os.path.exists(path):
+            return []
+        out = []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(int(line))
+                    except ValueError:
+                        continue          # torn write: drop that one line
+        return out
+
+    def _save_free_list(self, ids):
+        path = self._free_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for pid in ids:
+                f.write("%d\n" % pid)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)             # atomic: a reader sees old or new
+
+    def free_page(self, pid):
+        """Return a page to the free list. The body is NOT zeroed: whoever
+        reallocates it overwrites it, and a zero would only make a use-after-free
+        read look like an empty page instead of a bug."""
+        if pid is None or pid <= 0:
+            return False                  # page 0 is never free
+        ids = self.free_list()
+        if pid in ids:
+            return False
+        ids.append(pid)
+        self._save_free_list(ids)
+        return True
+
+    def alloc(self, body=None):
+        """Allocate one page: from the free list if anything is there, else by
+        growing the file.
+
+        Reusing a freed page id is safe ONLY because the btree merges first and
+        then frees: at the moment a page becomes reusable, no separator and no
+        sibling points at it.
         """
         # Ask the FILE SIZE, not os.path.getsize: in "a+b" mode the file length
         # is only current after a flush, and getsize on a just-written file can
@@ -158,8 +214,18 @@ class PageStore:
         # which silently overwrote page 0.
         self.f.flush()
         self.n = max(getattr(self, 'n', 0), self._size())
-        pid = self.n
-        self.n += 1
+        # NEVER hand out a page id that is still inside the file. A merged-away
+        # page id is a real hole and safe to reuse; a page id beyond the end
+        # from a list file that outlived its data file is not -- reusing it
+        # would write into the middle of a live page. Only ids strictly below
+        # the current file size are taken, and anything above is discarded.
+        spare = [p for p in self.free_list() if 0 < p < self.n]
+        if spare:
+            pid = spare.pop()
+            self._save_free_list(spare)
+        else:
+            pid = self.n
+            self.n += 1
         body = bytes(PAGE_SIZE - PHDR.size) if body is None else bytes(body)
         if len(body) != BODY:
             raise ValueError("body must be exactly %d bytes" % BODY)

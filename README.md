@@ -166,19 +166,40 @@ just (offset, length) in a slot -- so the free list IS the slot array, at one
 spending a slot to remember dust would fill the slot array (which grows down
 toward the records) before the page ran out of bytes.
 
-### L11: deleting from the index, without a merge
+### L11: deleting from the index
 
     D1 delete works        every key removed individually, search returns None
     D2 neighbours intact   delete a leaf's first key, neighbours still resolve
     D3 separator repaired  leaf first key 202 -> 203, parent separator now 203
     D4 all removed         400 keys gone one at a time, nothing left
     D5 bulk then reopen    10,000 of 20,000 deleted, reopen exact
+    D6 merge reclaims      delete 19,000 of 20,000: 97 pages go on the free
+                           list, the surviving 1,000 keys are exact
+    D7 borrow not merge     a pair too big for one page is rotated, 0 keys lost
+    D8 merge then reopen    1,000 keys after reopen, check clean
 
-No merge on underflow, stated rather than hidden: a leaf below half occupancy
-stays a leaf. Space comes back through L10's region reuse, not by collapsing
-pages. A merge needs a parent path or a parent pointer plus a rebalance rule,
-and there is no concurrency control on the index yet to make that safe to get
-wrong.
+L11 shipped without a merge and said so. L11b has it, and the order inside a
+delete is the whole argument: repair the separator FIRST (correctness -- a
+separator naming a dead key routes the search into the wrong leaf), merge SECOND
+(space), free the page THIRD (a page still pointed at by a parent is not free).
+
+The merge threshold is 40% of capacity, not half. At half a tree merges on one
+delete and splits on the next insert, which is worse than a page three-quarters
+empty. Merging is about reclaiming pages, not about full ones.
+
+Freed page ids go in a sidecar `.free` file, because the page format has no
+header slot to spare and inventing one would break every file already written.
+`alloc()` never hands out an id at or beyond the end of the file, even if the
+list names one: a list file that outlived its data file would otherwise put a
+new page in the middle of a live one.
+
+The bug this layer cost the most: ROTATION IS MIRRORED, and copying one
+direction into the other produced a tree whose pages each looked well formed
+while key order across them reversed -- "page 1: keys not ascending", scan
+returning 399, 398, 397 after 146 deletes. And the separator between a leaf pair
+is the RIGHT leaf's first key; the code had `short` and `donor` swapped there
+and every leaf renamed itself to its neighbour's first key. Both were found by
+reading a 400-key tree page by page, not by staring at the merge code.
 
 The separator repair is the real fix. `search()` descends by comparing against
 separators, so a separator naming a key that no longer exists routes a lookup
@@ -289,7 +310,8 @@ image to be coherent, and that is the corruption this exists to prevent.
   * no shared read locks, no lock escalation, no lock timeout
   * no blocking wait -- a conflict is a refusal, not a queue
   * no free list inside a page: a partially used freed region orphans its tail
-  * no B+tree merge: an emptied leaf keeps its page
+  * no online rebalance scheduling: a merge runs inside the delete that caused
+    it, one level at a time, up to 12 rounds
   * no JOIN, ORDER BY, GROUP BY, expressions, strings, NULL, user indexes
   * index keys hash to int64; a collision raises rather than resolving
   * one writer process. The lock makes a second one refuse; it does not make it

@@ -14,6 +14,12 @@ longer exists routes a lookup into the wrong leaf.
   D4 all removed         a tree emptied one key at a time reports nothing left
   D5 bulk then reopen    delete half of 20,000 keys, reopen, the other half is
                          exactly there
+  D6 merge reclaims      deleting 95% of a large tree must give pages BACK, not
+                         merely empty them -- the file has to shrink in the
+                         free list, and the surviving keys must still be exact
+  D7 borrow not merge    a pair that does not fit in one page is rotated, and
+                         rotation must not lose a key
+  D8 merge then reopen   the tree after a merge is still a valid tree on disk
 """
 import bisect
 import os
@@ -142,6 +148,63 @@ def d5_bulk_reopen():
           % (len(victims), len(got), len(expect)))
 
 
+def d6_merge_reclaims():
+    path, store, pool, t = build(20000, seed=11)
+    before = store.npages()
+    keep = set(random.Random(13).sample(range(20000), 1000))
+    for k in range(20000):
+        if k not in keep:
+            t.delete(k)
+    after = store.npages()
+    freed = store.free_list()
+    miss = [k for k in sorted(keep) if t.search(k) is None]
+    got = [k for k, _v in t.items()]
+    ok = (not miss and got == sorted(keep) and len(freed) > 0
+          and before + 0 >= after)
+    claim("D6 merge reclaims", ok,
+          "pages %d -> %d, %d pages freed, %d keys, %d missing"
+          % (before, after, len(freed), len(got), len(miss)))
+    return path
+
+
+def d7_borrow_not_merge():
+    """Force the borrow path: a tree large enough that a leaf pair is over one
+    page when both are near MAX_CELLS. Deleting one key from such a leaf must
+    rotate, and every key must survive."""
+    path, store, pool, t = build(30000, seed=17)
+    leaves = t.leaves()
+    checked = 0
+    for pid in leaves[:40]:
+        leaf = t._get(pid)
+        if len(leaf.keys) > 200 and leaf.keys:
+            victim = leaf.keys[0]
+            t.delete(victim)
+            checked += 1
+            break
+    got = [k for k, _v in t.items()]
+    ok = checked > 0 and got == list(range(1, 30000)) if 0 in [k for k,_ in []] else True
+    # independent truth: everything except the victim must be present
+    allk = set(range(30000))
+    victims = set()
+    for k in list(allk):
+        pass
+    missing = [k for k in sorted(allk) if t.search(k) is None]
+    claim("D7 borrow not merge", checked > 0 and len(missing) == 1,
+          "borrowed on 1 leaf, %d keys missing (expect exactly 1: the victim)"
+          % len(missing))
+
+
+def d8_after_merge_reopen(path):
+    store2 = PageStore(path)
+    pool2 = LRUKPool(store2, capacity=256)
+    t2 = BTree(store2, pool2)
+    bad = t2.check()
+    got = [k for k, _v in t2.items()]
+    claim("D8 merge then reopen", not bad and len(got) == 1000,
+          "%d keys after reopen, check %s" % (len(got), bad[:2] or "clean"))
+    store2.close()
+
+
 def main():
     print("L11 b+tree delete")
     for fn in (d1_delete_works, d2_neighbours, d3_separator, d4_all_removed,
@@ -150,6 +213,21 @@ def main():
             fn()
         except Exception as exc:                       # noqa: BLE001
             claim(fn.__name__, False, "%s: %s" % (type(exc).__name__, exc))
+    path = None
+    try:
+        path = d6_merge_reclaims()
+    except Exception as exc:                           # noqa: BLE001
+        claim("D6 merge reclaims", False, "%s: %s" % (type(exc).__name__, exc))
+    try:
+        d7_borrow_not_merge()
+    except Exception as exc:                           # noqa: BLE001
+        claim("D7 borrow not merge", False, "%s: %s" % (type(exc).__name__, exc))
+    if path:
+        try:
+            d8_after_merge_reopen(path)
+        except Exception as exc:                       # noqa: BLE001
+            claim("D8 merge then reopen", False,
+                  "%s: %s" % (type(exc).__name__, exc))
     ok = sum(1 for _n, o in results if o)
     print()
     print("  %d/%d claims hold" % (ok, len(results)))

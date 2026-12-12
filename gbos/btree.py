@@ -37,6 +37,11 @@ NONE32 = 0xFFFFFFFF
 # wrong constant is exactly how you get "pack_into requires a buffer of at
 # least 4090 bytes": the capacity check said the 292nd cell fit and it did not.
 MAX_CELLS = (BODY - HDR.size) // CELL.size
+# Merge threshold. NOT half of MAX_CELLS: at 145 the tree would merge on one
+# delete and split on the next insert, which is worse than leaving the page
+# three-quarters empty. 40% is about reclaiming pages, not about full ones.
+MIN_LEAF = max(1, (MAX_CELLS * 2) // 5)
+MIN_INTERNAL = max(1, (MAX_CELLS * 2) // 5)
 
 
 class Node:
@@ -259,38 +264,254 @@ class BTree:
 
     # ---------------------------------------------------------------- check
     def delete(self, key):
-        """Remove one key. Returns True if it was there.
+        """Remove one key, then repair the invariants the removal broke.
 
-        Deliberately NOT a merge-on-underflow tree. The reason is in the file
-        format: a leaf whose keys fall below half stays a leaf, and the only
-        repair done is the one correctness demands -- the SEPARATOR in the
-        parent must stop naming the deleted key, because a separator that no
-        longer exists sends later searches to the wrong leaf.
+        L11 shipped this with no merge and said so. L11b adds the merge, and the
+        order is the whole argument:
 
-        Two things follow, and both are stated rather than hidden:
+            1 the separator must stop naming a key that no longer exists,
+              because `search()` descends by comparing against separators and a
+              stale separator routes a lookup into the wrong leaf. This was the
+              L11 fix and it stays first: it is correctness, everything after it
+              is space.
+            2 only then may a leaf below half occupancy be merged with a
+              neighbour, and an internal node with too few children be merged
+              too.
+            3 only then may the emptied page id go on the free list.
 
-          * no merge means a tree that has lost most of its keys keeps its
-            pages. Space comes back only through L10's region reuse, not by
-            collapsing empty pages. A merge would need a parent pointer or a
-            path stack and a rebalance rule, and with no concurrency control on
-            the index that is a large amount of new surface for no gain here.
-          * the separator repair is a real fix, not a formality. `search()`
-            descends by comparing against separators; if a leaf's first key is
-            deleted and the separator still says it exists, every lookup of
-            that key lands in the right leaf and finds nothing (correct), but a
-            lookup of the key BETWEEN the old and new separator lands in the
-            wrong leaf (a wrong answer, silently).
+        Doing 2 before 1 would merge using a separator that is already wrong.
+        Doing 3 before 2 would hand out a page id that a parent still points at.
+
+        Deletion from the INDEX is rare in this engine -- MVCC deletes write a
+        tombstone version and leave the index entry alone, and gc repoints
+        rather than removes. So this path exists for the case where a key must
+        genuinely stop existing, not for every row delete.
         """
-        pid, node = self._descend(key)
-        i = bisect.bisect_left(node.keys, key)
-        if i >= len(node.keys) or node.keys[i] != key:
+        path = self._path(key)
+        if not path:
             return False
-        del node.keys[i]
-        del node.vals[i]
-        self._put(pid, node)
-        if i == 0 or not node.keys:
-            self._repair_separators(pid, node)
+        leaf_pid, leaf = path[-1]
+        i = bisect.bisect_left(leaf.keys, key)
+        if i >= len(leaf.keys) or leaf.keys[i] != key:
+            return False
+        del leaf.keys[i]
+        del leaf.vals[i]
+        self._put(leaf_pid, leaf)
+        if i == 0:
+            self._repair_separators(leaf_pid, leaf)
+        # Re-walk: the repair may have rewritten separators, and the merge has
+        # to act on the tree as it is now, not as it was.
+        # Re-walk, and keep re-walking: each merge can leave the level above
+        # under minimum, and the tree has to be brought back into shape all the
+        # way up in one delete. The bound is the tree height plus a margin, so a
+        # bug can never turn this into an infinite loop.
+        for _round in range(12):
+            path = self._path(leaf.keys[0] if leaf.keys else key)
+            if not path or not self._rebalance(path):
+                break
         return True
+
+    def _path(self, key):
+        """Every (page_id, node) from the root down to the leaf for key.
+
+        A path stack, not parent pointers. Parent pointers would have to be
+        maintained across every split and every root change, and the page format
+        has no field for them; a path costs O(depth) reads per delete and is
+        thrown away after one operation. Deletes are rare here, so the trade is
+        the right way round.
+        """
+        pid = self.root
+        path = []
+        while True:
+            node = self._get(pid)
+            path.append((pid, node))
+            if node.kind == LEAF:
+                return path
+            i = bisect.bisect_right(node.keys, key) - 1
+            pid = node.leftmost if i < 0 else node.vals[i]
+            if pid is None:
+                return []
+
+    def _rebalance(self, path):
+        """Merge children that fell below minimum occupancy, deepest first.
+
+        Walks the path from the leaf upward. At each level the node is compared
+        with a sibling; if the pair fits in one page they are merged, the
+        separator that stood between them is removed, and the emptied page id
+        goes on the store's free list. If they do not fit, keys are borrowed so
+        that neither side is below minimum.
+
+        The minimum is not half the capacity. Half of 291 is 145, and a tree
+        that merges at 145 thrashes: delete one key, merge, insert one key,
+        split. MIN is set lower on purpose -- merging is about reclaiming pages,
+        not about keeping pages perfectly full, and a page 40% full is a page
+        that is not costing anybody anything.
+        """
+        for depth in range(len(path) - 1, 0, -1):
+            pid, node = path[depth]
+            parent_pid, parent = path[depth - 1]
+            kids = self._children(parent)
+            try:
+                ci = kids.index(pid)
+            except ValueError:
+                return False                  # tree changed under us; stop
+            if node.kind == LEAF:
+                if len(node.keys) >= MIN_LEAF:
+                    return False
+            else:
+                if len(node.vals) + 1 >= MIN_INTERNAL:
+                    return False
+            # pick the sibling with more room: left if it has fewer keys
+            if ci + 1 < len(kids):
+                sib_pid, sib_is_right = kids[ci + 1], True
+            elif ci > 0:
+                sib_pid, sib_is_right = kids[ci - 1], False
+            else:
+                return False                  # only child: nothing to merge with
+            sib = self._get(sib_pid)
+            if self._merge(parent_pid, parent, ci, node, pid, sib, sib_pid,
+                           sib_is_right):
+                # The parent just lost a child, so the parent is now the node
+                # that may be under minimum. Returning here without asking it
+                # again was the first version's mistake: pages came back one
+                # level at a time and a large delete left the upper levels fat.
+                return True
+
+    def _children(self, node):
+        return [node.leftmost] + list(node.vals)
+
+    def _merge(self, parent_pid, parent, ci, node, pid, sib, sib_pid, right):
+        """Merge pid into sib (or sib into pid), then drop the separator.
+
+        `right` says whether the sibling sits to the right of pid. The argument
+        order of the merged key list has to follow the tree's key order, NOT the
+        order the arguments arrived in -- getting that backwards produces a tree
+        whose pages each look fine and whose search returns the wrong leaf.
+        """
+        if right:
+            lo, lo_pid, hi, hi_pid = node, pid, sib, sib_pid
+            sep_index = ci
+        else:
+            lo, lo_pid, hi, hi_pid = sib, sib_pid, node, pid
+            sep_index = ci - 1
+        if len(lo.keys) + len(hi.keys) > MAX_CELLS:
+            self._borrow(parent_pid, parent, ci, node, pid, sib, sib_pid, right)
+            return False
+        if lo.kind == LEAF:
+            merged = Node(LEAF, lo.keys + hi.keys, lo.vals + hi.vals)
+        else:
+            # internal merge: the separator MOVES DOWN and becomes leftmost of
+            # the right half's cells -- it is the key that used to divide them.
+            sep = parent.keys[sep_index]
+            merged = Node(INTERNAL, lo.keys + [sep] + hi.keys,
+                          lo.vals + [hi.leftmost] + hi.vals,
+                          leftmost=lo.leftmost)
+        self._put(lo_pid, merged)
+        self._put(parent_pid, self._without_child(parent, sep_index))
+        self.store.free_page(hi_pid)
+        return True
+
+    def _without_child(self, parent, sep_index):
+        """The parent with child sep_index+1 removed, and its separator gone."""
+        keys = list(parent.keys)
+        vals = list(parent.vals)
+        del keys[sep_index]
+        del vals[sep_index]
+        out = Node(parent.kind, keys, vals, leftmost=parent.leftmost)
+        return out
+
+    def _borrow(self, parent_pid, parent, ci, node, pid, sib, sib_pid, right):
+        """A merge that does not fit becomes a rotation across the separator.
+
+        This is the method that cost the most to get right, and the reason is
+        worth writing down: the two directions are MIRRORS, and copying one into
+        the other is the natural thing to do and produces a tree whose pages
+        each look well formed while the key order across them is reversed.
+
+        The rule, once: `right` says the DONOR sits to the right of the short
+        side. So
+
+            right=True   donor is the right sibling -> move the donor's FIRST
+                         keys onto the END of the short side
+            right=False  donor is the left sibling  -> move the donor's LAST
+                         keys onto the FRONT of the short side
+
+        taking the donor's head in both cases is what reversed the order, and
+        the symptom was "page 1: keys not ascending" after 146 deletes, with the
+        scan returning 399, 398, 397.
+
+        For an internal node there is one more piece: the separator does not
+        vanish, it MOVES DOWN into the short side, and a key from the donor
+        moves up to take its place. Writing that move for the wrong direction is
+        the same mirror mistake, one level harder to see.
+        """
+        if right:
+            short, short_pid, donor, donor_pid = node, pid, sib, sib_pid
+            sep_index = ci
+        else:
+            short, short_pid, donor, donor_pid = node, pid, sib, sib_pid
+            sep_index = ci - 1
+        minimum = MIN_LEAF if short.kind == LEAF else MIN_INTERNAL
+        need = minimum - len(short.keys)
+        if need <= 0 or len(donor.keys) <= need:
+            return                        # nothing to spare; leave it alone
+
+        if short.kind == LEAF:
+            if right:
+                moved_k = donor.keys[:need]
+                moved_v = donor.vals[:need]
+                short.keys = short.keys + moved_k
+                short.vals = short.vals + moved_v
+                donor.keys = donor.keys[need:]
+                donor.vals = donor.vals[need:]
+            else:
+                moved_k = donor.keys[-need:]
+                moved_v = donor.vals[-need:]
+                short.keys = moved_k + short.keys
+                short.vals = moved_v + short.vals
+                donor.keys = donor.keys[:-need]
+                donor.vals = donor.vals[:-need]
+            self._put(short_pid, short)
+            self._put(donor_pid, donor)
+            # The separator between a leaf pair is the RIGHT leaf's first key,
+            # so it has to be restated after any move. Which side is the right
+            # one depends on `right`, not on which side is short -- both ways
+            # round were tried and both were wrong once: the separator is the
+            # right leaf's first key, full stop, and `right` is what says which
+            # leaf that is.
+            lo_first = donor.keys[0] if right else short.keys[0]
+            keys = list(parent.keys)
+            keys[sep_index] = lo_first
+            self._put(parent_pid, Node(parent.kind, keys, list(parent.vals),
+                                       leftmost=parent.leftmost))
+            return
+
+        # internal node: the separator moves down, a donor key moves up
+        sep = parent.keys[sep_index]
+        if right:
+            # donor on the right: its first key rises, its leftmost child
+            # becomes the short side's last cell
+            up = donor.keys[0]
+            new_short = Node(INTERNAL, short.keys + [sep],
+                             short.vals + [donor.leftmost],
+                             leftmost=short.leftmost)
+            new_donor = Node(INTERNAL, donor.keys[1:], donor.vals[1:],
+                             leftmost=donor.vals[0])
+        else:
+            # donor on the left: its last key rises, its last child becomes the
+            # short side's leftmost, and the separator becomes its first cell
+            up = donor.keys[-1]
+            new_short = Node(INTERNAL, [sep] + short.keys,
+                             list(short.vals),
+                             leftmost=donor.vals[-1])
+            new_donor = Node(INTERNAL, donor.keys[:-1], donor.vals[:-1],
+                             leftmost=donor.leftmost)
+        self._put(short_pid, new_short)
+        self._put(donor_pid, new_donor)
+        keys = list(parent.keys)
+        keys[sep_index] = up
+        self._put(parent_pid, Node(parent.kind, keys, list(parent.vals),
+                                   leftmost=parent.leftmost))
 
     def _repair_separators(self, pid, node):
         """Walk up from a leaf whose FIRST key changed and fix the separator.
