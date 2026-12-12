@@ -117,7 +117,7 @@ def k1_truncate():
     e.checkpoint()
     after = os.path.getsize(lg)
     n = len(rows(e))
-    e.store.sync(); e.log.close()
+    e.store.sync(); e.close()
     e2 = MVCCEngine(path)
     n2 = len(rows(e2))
     claim("K1 truncate then replay", after < before and n == 20 and n2 == 20,
@@ -195,7 +195,7 @@ def k5_twice():
     e.checkpoint()
     t = e.begin(); e.put(t, "late", 777); e.commit(t)
     e.checkpoint()
-    e.store.sync(); e.log.close()
+    e.store.sync(); e.close()
     e2 = MVCCEngine(path)
     d2 = rows(e2)
     claim("K5 two checkpoints", d2.get("late") == 777 and len(d2) == 21,

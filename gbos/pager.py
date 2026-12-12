@@ -25,11 +25,100 @@ PHDR = struct.Struct("<II")      # page_id, crc32 of body
 BODY = PAGE_SIZE - PHDR.size
 
 
-class PageStore:
-    """Fixed-size pages, no in-memory caching. Reads always hit the disk, so
-    the buffer pool above is the only thing that can make a hit."""
+class StoreLocked(RuntimeError):
+    """Another process holds the write lock on this file.
+
+    Two processes on one page file is not a slow case, it is a corruption case:
+    each has its own buffer pool (so dirty pages are invisible to the other) and
+    its own undo image (so a rollback writes back stale pages over the other's
+    commits). The lock is a refusal, not a queue, because a queue would need a
+    scheduler and a timeout, and this engine has neither.
+    """
+
+
+def _acquire_os_lock(f):
+    """Take an exclusive, NON-BLOCKING lock on the whole file.
+
+    Windows and POSIX disagree about everything here, so both paths are explicit
+    rather than hidden behind a try/except:
+
+        Windows  msvcrt.locking(fd, LK_NBLCK, 1) locks one byte from the current
+                 position. It raises OSError when contested.
+        POSIX    fcntl.flock(fd, LOCK_EX | LOCK_NB) locks the descriptor.
+
+    Returns True if the lock was taken, False if somebody else holds it.
+    """
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _release_os_lock(f):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+class StoreLock:
+    """A lock file beside the data file, holding the OS lock.
+
+    A separate file rather than the data file itself, for one reason that cost
+    an afternoon on Windows: msvcrt.locking locks a byte RANGE from the current
+    position, and the page writes seek all over the file. Locking byte 0 of the
+    data file means every write that seeks past it drops the lock on some
+    platforms and trips over it on others. A dedicated one-byte file is locked
+    once, at open, and never seeked.
+    """
 
     def __init__(self, path):
+        self.path = path + ".lock"
+        self.f = open(self.path, "a+b")
+        self.held = _acquire_os_lock(self.f)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+    def release(self):
+        if self.f is None:
+            return
+        if self.held:
+            _release_os_lock(self.f)
+        try:
+            self.f.close()
+        except OSError:
+            pass
+        self.f = None
+
+
+class PageStore:
+    """Fixed-size pages, no in-memory caching. Reads always hit the disk, so
+    the buffer pool above is the only thing that can make a hit.
+
+    Opening takes a cross-process lock. There is no shared-read mode: a reader
+    would still need the pool and the undo image to be coherent, and that is the
+    corruption this lock exists to prevent.
+    """
+
+    def __init__(self, path, exclusive=True):
         self.path = path
         # "r+b", not "a+b". In append mode CPython sends EVERY write to the end
         # of the file regardless of seek(), so alloc()'s seek(pid*PAGE_SIZE)
@@ -46,6 +135,15 @@ class PageStore:
         self._undo = {}
         self._owners = {}
         self._touched_last = {}
+        self._lock = None
+        if exclusive:
+            lock = StoreLock(path)
+            if not lock.held:
+                lock.release()
+                raise StoreLocked(
+                    "%s is open in another process (lock file %s)"
+                    % (path, path + ".lock"))
+            self._lock = lock
         self.recovered = self.recover()
 
     def alloc(self, body=None):
@@ -236,6 +334,11 @@ class PageStore:
         self.f.write(PHDR.pack(pid, zlib.crc32(body) & 0xFFFFFFFF) + body)
         self.writes += 1
 
+    def release_lock(self):
+        if getattr(self, "_lock", None) is not None:
+            self._lock.release()
+            self._lock = None
+
     def recover(self):
         """Called on open. If a txn was open when the process died, the undo
         image on disk is authoritative for the pages it names."""
@@ -299,6 +402,11 @@ class PageStore:
     def close(self):
         self.sync()
         self.f.close()
+        # The lock has to be dropped HERE, not in __del__. A file that refuses
+        # to reopen until the garbage collector runs is a file that looks
+        # permanently wedged to the next process, and the symptom is another
+        # process's crash rather than this one's.
+        self.release_lock()
 
 
 class LRUKPool:

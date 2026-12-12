@@ -24,6 +24,10 @@ def run(n=20000, seed=7):
     st.sync()
     got = [k for k, _v in bt.items()]
     print("scan sorted:", got == list(range(n)), "count", len(got))
+    # L13 put a cross-process lock on the file. Reopening in THIS process means
+    # the first handle has to go: two buffer pools on one page file is exactly
+    # the corruption the lock exists to refuse, and a test is not exempt.
+    st.close()
     st2 = PageStore(path); bt2 = BTree(st2, LRUKPool(st2, capacity=256))
     print("reopen root", bt2.root, "check", bt2.check()[:3] or "clean")
     miss2 = [k for k in range(n) if bt2.search(k) != (k // 400, k % 400)]

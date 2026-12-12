@@ -104,7 +104,7 @@ def g5_across_restart():
     e.gc()
     expect = {k: 3 for k in keys}
     e.checkpoint()
-    e.store.sync(); e.log.close()
+    e.store.sync(); e.close()
     e2 = MVCCEngine(path)
     t = e2.begin(); got = {k: e2.get(t, k) for k in keys}; e2.commit(t)
     bad = check_consistency(e2)

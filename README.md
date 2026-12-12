@@ -125,290 +125,152 @@ The last two numbers are the point. `fit2.py` fits `merge`, `outsort` and
 `out_sm` on a TRAIN set and reports on a TEST set it never saw, because tuning
 on the shapes you then report accuracy on is circular.
 
-### What is still zero
+### L10: freed space comes back, and the splice that had to come first
 
-No B-tree or any disk-resident index. Nothing is stored through the page store
-yet -- the version chain is still in memory, so the buffer pool is exercised by
-the bench and not by a query. No parser, no SQL, no planner above "pick a join
-algorithm". No concurrency: one engine, no locks, no 2PL, no serializable
-validation. Saying so is cheaper than being asked.
+L8's own README said the honest thing about it: gc reclaimed versions and the
+bytes stayed where they were, so a table that delete-and-inserts forever grew
+forever. This layer hands the bytes back.
 
-## L3: something actually lives in the pages
+    S1 file plateaus        300 update cycles: page count 3, 3, 3, 3, 3, 3
+    S2 no dangling read     4 reclaimed slot ids, 0 still readable
+    S3 splice before free   40 keys x 6 gc rounds, 0 wrong
+    S4 reuse is real        reusable bytes 3858 -> 2928 after 30 inserts
+    S5 across restart       50 keys, consistency clean after reopen
 
-    gbos/heap.py     slotted pages -- variable-length records, stable slot ids
-    gbos/btree.py    B+tree index, 291 cells per page, split on insert
-    gbos/engine.py   table = heap + index over one page file
-    gbos/pager.py    + per-transaction undo log and recovery
-    tools/check_btree.py   grow to 20,000 keys in random order and verify
-    tools/check_engine.py  index and heap must agree with each other
-    tools/crash_pages.py   kill the process mid-write, 16 trials + 1 directed
+Two bugs fell out of this, and both were the kind that returns a wrong answer
+instead of an error.
 
-    $ python tools/check_btree.py     cells/page 291, 112 pages, 20000 keys
-                                      check clean, 0 misses, reopen 0 misses
-    $ python tools/check_engine.py    3000 rows, verify clean, reopen clean
-    $ python tools/crash_pages.py     consistent 16/16, directed mid-txn
-                                      crash rolled back (recovered_pages=2)
+The first: gc removed versions from a chain and never wrote the survivor's
+`nxt` pointer. `_versions()` stops at the first record it cannot read, so a hole
+in the middle SILENTLY TRUNCATED the walk and handed the reader the newest value
+*behind* the hole -- a stale read with no exception. The splice now happens
+before anything is killed, and the bytes are released last, because releasing a
+region a surviving chain still walks through is how a new record lands inside an
+old row.
 
-### Where the buffer pool finally got a user
+The second: a freed slot kept a non-zero length, so `reusable()` handed the same
+byte region out on the next insert. Two live slots pointed at one offset and the
+newer record overwrote the older. It presented as "hash collision: key k000 and
+k049 share index key" and, once chains were involved, as "version chain cycles"
+-- one double-allocation wearing two masks. A consumed region now retires its
+slot id; the region is reused under a NEW slot id, never the old one, because a
+stale pointer reading somebody else's row is worse than an error.
 
-L2's pool was exercised only by a bench. Now every index descent, every heap
-read and every split goes through `pool.get`, and `pool.put` is the only way a
-page reaches the disk. The store counts reads and writes, so "the pool is
-being used" is a number, not a claim.
+Leftover bytes inside a partially used region are orphaned. Reclaiming them
+needs a real free list per page, and that is the change a different scale would
+demand.
 
-### Five bugs, and what each one taught
+### L11: deleting from the index, without a merge
 
-Recording these because each was found by an invariant check rather than by
-reading the code, and each had a symptom that pointed somewhere else:
+    D1 delete works        every key removed individually, search returns None
+    D2 neighbours intact   delete a leaf's first key, neighbours still resolve
+    D3 separator repaired  leaf first key 202 -> 203, parent separator now 203
+    D4 all removed         400 keys gone one at a time, nothing left
+    D5 bulk then reopen    10,000 of 20,000 deleted, reopen exact
 
-1. **`open(path, "a+b")`**. In append mode CPython sends every write to the end
-   of the file regardless of `seek()`. Page 0 stayed all zeros while its
-   content landed at offset 4096. Valid checksums, growing file, and every read
-   of page 0 returned an empty page. The lesson is not "use r+b", it is that
-   the failure mode of a silent write redirect is *plausible data*, not an
-   exception.
-2. **A cell size that did not match its struct**. `"<qIH"` is 14 bytes; the
-   page capacity was computed with 12. Capacity said 292 cells fit; the 292nd
-   `pack_into` raised. Always let the struct define the size.
-3. **The B+tree's first node allocated at page 0**, on top of its own root
-   pointer. The first split then read metadata bytes as a node header. Page 0
-   has one job and a node may never take it.
-4. **A rebuild that zeroed the internal `right` pointer**, so the caller's
-   `build(ents); set_right(node.right)` wrote NONE -- it read `node.right`
-   after `build` had already cleared it. Passed-in state has to survive the
-   rebuild that consumes it.
-5. **A missing `fsync` before reopening**, in the *test*. It produced "exactly
-   one key missing after reopen, at every tree size" -- which looks like a tree
-   bug and was a race against the OS writeback thread. A test that reads its
-   own unflushed writes is not testing durability, it is testing luck.
+No merge on underflow, stated rather than hidden: a leaf below half occupancy
+stays a leaf. Space comes back through L10's region reuse, not by collapsing
+pages. A merge needs a parent path or a parent pointer plus a rebalance rule,
+and there is no concurrency control on the index yet to make that safe to get
+wrong.
 
-### The crash guarantee, stated at the strength it actually has
+The separator repair is the real fix. `search()` descends by comparing against
+separators, so a separator naming a key that no longer exists routes a lookup
+into the wrong leaf. Deleting the first key of a leaf without updating its
+parent leaves the tree returning the right answer for the deleted key (None) and
+the wrong one for the key next to it.
 
-`tools/crash_pages.py` kills a writer at a random moment, 16 times, plus once
-inside a three-row transaction after the pages reached the disk. In every case
-the reopened file is at the last commit point: acknowledged rows present and
-correct, unacknowledged rows either absent or correct, no torn heap/index pair.
+### L12: SQL, bounded and said so
 
-The mechanism is a page-level undo log, and the choice is deliberate:
+    CREATE TABLE t (k, v)                    -- no types; a value is a u32
+    INSERT INTO t VALUES 1, 10, 2, 20
+    SELECT * FROM t
+    SELECT v FROM t WHERE k = 5
+    UPDATE t SET v = 99 WHERE k = 5
+    DELETE FROM t WHERE k = 1
+    BEGIN / COMMIT / ROLLBACK / CHECKPOINT / GC
 
-    a redo log needs every write to go through it plus a checkpoint protocol
-    before it can be truncated; an undo log needs the old bytes of each touched
-    page and gives one exact guarantee with no checkpoint at all -- roll back
-    to the last commit point.
+    Q1 insert and scan     numeric key order, not string order ([1, 9, 10])
+    Q2 point lookup        WHERE k = 5 returns exactly one row
+    Q3 update              updated=1, value 77
+    Q4 delete              neighbours left, sorter still sorted
+    Q5 syntax refused      5/5 malformed statements, each with an offset
+    Q6 autocommit aborts   a failed statement leaves nothing behind
+    Q7 explicit txn        ROLLBACK discards, COMMIT keeps
+    Q8 two tables          keys do not leak between tables
+    Q9 restart             50 rows survive close and reopen
 
-The price is stated rather than hidden: **committed work that was never fsynced
-can be lost**. `commit()` fsyncs, so the window is one fsync wide, but this is
-atomicity, not durability. A redo log is the next layer.
+Not here and not claimed: JOIN, ORDER BY, GROUP BY, expressions, strings as
+values, NULL, user-declared indexes.
 
-### What is still zero
+Three refusals worth naming, because a parser that fills in what you meant is a
+parser that hides typos:
 
-No MVCC visibility (a table holds one version of each row), no concurrency
-control, no redo log, no free-space map (a killed row's bytes are not
-reclaimed), no parser, no SQL, no planner above "pick a join algorithm", no
-B+tree delete or merge, no variable-length index keys (keys are hashed to
-int64, which is a collision risk stated openly rather than papered over).
+  * `SELECT FROM t` was ACCEPTED by the first version -- the column list became
+    optional as soon as the next word happened to be FROM, so it silently
+    supplied `*` for a statement the user got wrong. It is now an error with an
+    offset.
+  * the unknown-statement message listed `from, into, set, values, where` as
+    things you could start a statement with. Statement keywords and reserved
+    words are now two sets.
+  * `DELETE` and `UPDATE` without `WHERE` are refused rather than read as "all
+    rows". A scan-and-write-everything loop inside one transaction is a
+    different operation and deserves to be asked for.
 
-## L4-L6: versions, a read view, and a log that survives the kill
+The planner is one line of honesty: there is exactly one access path, the index
+on the key, so planning is deciding whether the WHERE clause can use it.
+`SELECT *` is a scan and `WHERE k = 5` is a point lookup. A cost comparison
+between one option is decoration.
 
-    gbos/mvcc.py    version chains on the heap + ReadView snapshots
-    gbos/redo.py    page-image redo log with commit markers
-    tools/check_mvcc.py     6 claims, each one a named anomaly
-    tools/check_redo.py     the log on its own
-    tools/check_durable.py  the assembled engine, killed mid-flight
+Keys are `table \x00 %010d` -- zero padded, because without it `10` sorts before
+`9` and a scan comes back shuffled in a way that reads like a sort bug.
 
-    $ python tools/check_mvcc.py     6/6 claims hold
-    $ python tools/check_redo.py     4/4 claims hold
-    $ python tools/check_durable.py  4/4 claims hold
+### L13: two processes, one file
 
-### What each claim actually is
+    P1 second refused     a real child process opens the same file, gets refused
+    P2 released on close  after close, a child opens fine
+    P3 not wedged         the refusal leaves the holder working
+    P4 different files    two processes, two files, both fine
+    P5 lock is separate   the data file is not the lock target
 
-    C1 chain grows        an update appends; the old version keeps its bytes
-    C2 repeatable read    two reads in one txn agree after another commits
-    C3 no lost update     a second writer raises, it does not silently win
-    C4 delete visibility  a deleted row stays visible to an older snapshot
-    C5 abort              an aborted txn leaves nothing behind
-    C6 restart            committed versions survive; chains still decode
+Two processes on one page file is not a slow case, it is a corruption case: each
+has its own buffer pool (dirty pages invisible to the other) and its own undo
+image (a rollback writes stale pages over the other's commits). The lock is a
+refusal, not a queue -- a queue would need a scheduler and a timeout.
 
-    E1 durability         kill after commit(), no data page fsynced, row is back
-    E2 rollout            kill mid-transaction: that txn gone, earlier ones intact
-    E3 snapshot           an old view keeps its value, and the value after
-                          reopen is the new one
-    E4 chain on disk      six versions of one key survive a reopen and still
-                          resolve to the newest visible
+A sidecar `.lock` file, not the data file. On Windows `msvcrt.locking` locks a
+byte RANGE from the current position, and page writes seek all over the file, so
+locking the data file means the protection moves or breaks every time a write
+happens -- exactly when it is needed. The sidecar is locked once at open and
+never seeked.
 
-### The chain direction, and what it costs
+The lock is dropped in `close()`, not in `__del__`. A file that refuses to reopen
+until the garbage collector runs looks permanently wedged to the next process,
+and the symptom is that process's crash rather than this one's.
 
-Index points at the OLDEST version; each version links forward to the newer one.
-Chosen for the write path: an update appends a version and patches one pointer,
-and the B+tree is written only when a key appears for the first time. A backward
-chain would make every update rewrite the index entry.
-
-The price, stated rather than hidden: reading a key updated N times walks N
-versions, and **nothing collects dead versions yet**. A table that updates one
-row a million times carries a million-version chain. That is listed as zero
-below, not glossed over.
-
-### Ordering: the bug that only a test could find
-
-`commit()` writes the log marker and fsyncs, THEN drops the undo image. The
-first version dropped the undo image first. If the marker write was lost, the
-transaction had not committed but its pages could no longer be rolled back --
-an acknowledged transaction that was never durable, which is the one failure a
-commit protocol exists to prevent.
-
-The same class of bug appeared twice more, in both cases where two pieces of
-state had to move together:
-
-  * `rollback()` restored the pages on disk but left the rolled-back content in
-    the buffer pool, so the next read returned the aborted version. Disk right,
-    answer wrong. The pool now gets told.
-  * PageStore had ONE undo image, so aborting transaction B rolled back to the
-    last commit, discarding transaction A's uncommitted work. A's write
-    vanished with no error -- caught by a test asserting the final value was
-    60 and seeing 100.
-
-Per-xid undo images fix that and create a new question the old design dodged:
-what if two live transactions write the same page? Their undo images cannot
-both be right. The answer here is coarse and it is checked rather than assumed
--- a page may be claimed by one uncommitted transaction at a time, and a second
-writer is refused. That is page-level write locking, adopted because per-xid
-undo is not sound without it.
-
-### xids have to survive a restart
-
-With xids restarting at 1, a reopened table had versions written by xids 1..4
-and a fresh transaction that was also xid 1. Its read view said `xmax=1`, so
-every version looked like it came from the future and the reader returned the
-ORIGINAL value -- committed data, four updates deep, read back as the first
-write. Nothing errored. The counter now lives in the index meta page and is
-bumped before each transaction starts.
-
-### What is still zero
-
-  * no dead-version garbage collection; chains grow without bound
-  * no log checkpoint, so the redo log grows without bound and `compact()`
-    raises rather than truncating records that are still the only copy
-  * no row locks, only the coarse page claim described above
-  * no free-space map: killed rows' bytes are never reclaimed
-  * no parser, no SQL; the planner is still "pick a join algorithm"
-  * no B+tree delete or merge
-  * index keys are hashed to int64, and a collision raises rather than being
-    resolved -- correct but limiting
-
-## L7-L9: a bounded log, reclaimed versions, and two writers that cannot both win
-
-    gbos/redo.py        + checkpoint marker + truncation
-    gbos/mvcc.py        + gc() + LockManager
-    tools/check_checkpoint.py   5 claims
-    tools/check_gc.py           6 claims
-    tools/check_locks.py        6 claims
-    tools/bench_gc.py           what the two cost
-
-    $ python tools/check_checkpoint.py   5/5 claims hold
-    $ python tools/check_gc.py          6/6 claims hold
-    $ python tools/check_locks.py       6/6 claims hold
-
-Twelve verification scripts now, all green:
-
-    crash_fuzz  bench_l2  _smoke_heap  check_btree  check_engine  crash_pages
-    check_mvcc  check_redo  check_durable  check_checkpoint  check_gc  check_locks
-
-### L7: the checkpoint, and why its order is the whole feature
-
-A checkpoint says "every page image up to here is durable in the data file, so
-the log records may be dropped". The order cannot be swapped:
-
-    sync the data file  ->  write the checkpoint marker  ->  truncate the log
-
-Truncating on the strength of pages that are still in the OS cache is the exact
-crash that loses a committed row: the log said it was disposable and the data
-file never received it. Because that failure is invisible in the common case
-(the OS flushes anyway), it is not tested by outcome -- `check_checkpoint.py` K3
-watches the calls and asserts `data-fsync` precedes `marker`. A test that only
-looked at the rows afterwards would pass in either order.
-
-    K1 truncate then replay   log 168592 -> 28 bytes, 20 rows before and after
-    K2 replay from marker     marker at 168592, replay applied 0 records
-    K3 sync before marker     observed ['data-fsync', 'marker', ...]
-    K4 crash after marker     20 rows after a crash between marker and truncate
-    K5 two checkpoints        21 rows after checkpointing twice
-
-### L8: dead-version garbage collection
-
-The safety rule, and it is the only one that holds without a transaction table
-that outlives the process: a version may be reclaimed if its `xmax` is
-committed, no live read view is older than that `xmax`, and it is not the
-newest version -- the newest must survive even when deleted, because the
-tombstone is what says "deleted". Reclaiming it would bring the row back.
-
-Versions leave the middle of a chain, and the first one may go too. When it
-does, the index has to be repointed. The first version of this code did
-`chain[1]` as the new head, which is dead whenever two adjacent versions are
-both reclaimed -- and the symptom was silent: `G4 chain 6 -> 0, value None`,
-the key simply gone. The fix is to compute the new head as "the first survivor",
-not "the next one".
-
-    G1 chain shrinks       100 updates -> 1 version, value 99, 99 reclaimed
-    G2 newest stays        delete then gc: still absent, tombstone intact
-    G3 old snapshot wins   an open view saw 3 where a new one saw 13, and gc
-                           reclaimed only what that view did not need
-    G4 index repointed     6 -> 1 version, value 5, consistency clean
-    G5 across restart      30 keys x 4 versions, 0 mismatches after reopen
-    G6 space returned      live slots 60 -> 1 (bytes actually left the page)
-
-### L9: row locks, because versioning cannot stop a lost update
-
-Two transactions that read the same value and both write produce two versions
-and the newer one wins. Nothing errors. That is a lost update, and no amount of
-MVCC prevents it: the decision to write has to be made against what the writer
-SAW, not against what is on the page.
-
-    W1 same row conflicts   second writer gets LockConflict, holder named
-    W2 other rows parallel  two txns, two keys, both commit
-    W3 lock released        after commit the next txn takes the lock
-    W4 abort releases       an aborted txn leaks no lock
-    W5 deadlock detected    a wait-for cycle raises DeadlockError, no hang
-    W6 lost update gone     both read 100, one refused, final 60 not 30
-
-W5 found the bug this layer exists to be careful about: a refusal that does not
-record the wait EDGE can never detect a cycle. The first version stored the key
-being waited on instead of the transaction holding it, so every walk terminated
-immediately and the detector never fired -- `LockConflict` where `DeadlockError`
-was owed. With no scheduler behind it, that would have been a caller retrying
-forever.
-
-What is here: exclusive write locks, held to commit, deadlock DETECTION (not
-prevention), no blocking, no shared read locks. Readers never wait, which is
-the point of snapshot isolation -- and it is also why read-write conflicts are
-not prevented, only write-write ones.
-
-### Measured cost
-
-    case                                  seconds
-    gc: 2000 versions of one row           0.0524   reclaimed 1999
-    gc: 300 keys x 4 versions              0.0692   reclaimed 900
-    gc: 300 keys x 12 versions             0.1280   reclaimed 3300
-    checkpoint (median of 5)               0.0015   log 5975224 -> 68 bytes
-
-    log bytes per committed single-row txn: ~12 KB
-
-The log grows by PAGE WRITES, not by rows: a 4 KiB image per touched page. So
-checkpoint frequency, not row count, is what bounds it -- and that is why the
-checkpoint has to be cheap, which at 1.5 ms it is.
-
-gc is O(all versions in the table), because there is no per-key dirty list. At
-these sizes that is microseconds to milliseconds; at a million keys it would be
-the wrong design.
+There is no shared-read mode. A reader would still need the pool and the undo
+image to be coherent, and that is the corruption this exists to prevent.
 
 ### What is still zero
 
   * no per-key dirty list, so gc scans the whole table
   * no shared read locks, no lock escalation, no lock timeout
   * no blocking wait -- a conflict is a refusal, not a queue
-  * no free-space map: reclaimed slot bytes are live-counted but not reused
-  * no parser, no SQL; the planner still picks a join algorithm by size
-  * no B+tree delete or merge
+  * no free list inside a page: a partially used freed region orphans its tail
+  * no B+tree merge: an emptied leaf keeps its page
+  * no JOIN, ORDER BY, GROUP BY, expressions, strings, NULL, user indexes
   * index keys hash to int64; a collision raises rather than resolving
-  * single process: locks and read views are in-memory and per-process, so two
-    processes on one file are not safe (the page store has no cross-process
-    file lock)
+  * one writer process. The lock makes a second one refuse; it does not make it
+    work. Shared access needs a lock manager outside the process
+
+### How to see it
+
+    python tools/demo.py script     the scripted walkthrough
+    python tools/demo.py            a prompt: gbos> SELECT * FROM t
+
+    16 verification scripts, every one green:
+
+        crash_fuzz  bench_l2  _smoke_heap  check_btree  check_engine
+        crash_pages  check_mvcc  check_redo  check_durable  check_checkpoint
+        check_gc  check_locks  check_space  check_delete  check_sql
+        check_proclock

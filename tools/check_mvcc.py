@@ -119,6 +119,7 @@ def c6_restart():
         t = e.begin(); e.put(t, "a", i); e.commit(t)
     bad = check_consistency(e)
     e.store.sync()
+    e.close()
     e2 = MVCCEngine(path)
     t = e2.begin(); got = e2.get(t, "a"); e2.commit(t)
     bad2 = check_consistency(e2)

@@ -536,25 +536,25 @@ class MVCCEngine:
 
     # --------------------------------------------------------------------- gc
     def gc(self, horizon=None):
-        """Reclaim versions no snapshot can ever see again.
+        """Reclaim versions no snapshot can ever see again, and SPLICE the chain
+        so the survivors still reach each other.
 
-        The rule, and it is the only safe one without a transaction table that
-        outlives the process: a version may go if
-            its xmax is committed (so the delete really happened, not just
-            marked by a live transaction), AND
-            every live read view has xmax strictly greater than its xmax (so no
-            snapshot that could still want it exists), AND
-            it is not the newest version of its chain -- the newest must stay
-            even when deleted, because that is the record that says "deleted".
+        The splice is the part L8 got wrong and it is worth naming, because the
+        failure was invisible: `_versions()` stops at the first record it cannot
+        read, so removing a version from the MIDDLE of a chain silently
+        truncated the walk. Every version behind the hole became unreachable and
+        the reader was handed the newest value *before* it -- a stale read with
+        no error, which is exactly the class of bug this whole engine is built
+        to make impossible.
 
-        Versions are removed from the MIDDLE of a chain. The index points at the
-        oldest, so the first version may also go; when it does, the index is
-        repointed at the next one with replace_value. Getting that wrong would
-        leave an index pointing at a dead slot, and the key would read as
-        missing rather than wrong -- the quietest possible failure.
+        Order, and none of it may move:
+            1 decide which versions die (committed delete, no live view wants it,
+              not the newest -- the tombstone must survive)
+            2 splice the survivors' `nxt` pointers around the holes
+            3 only then kill, and only then hand the bytes back
 
-        `horizon` overrides the computed one, for a test that wants to reclaim
-        while a deliberately-old view is open and see that it is refused.
+        Releasing bytes before splicing would let a new record land inside a
+        region a surviving chain still walks through.
         """
         if horizon is None:
             horizon = max((v.xmax for v in self._views()), default=None)
@@ -568,43 +568,82 @@ class MVCCEngine:
             chain = list(self._versions(head))
             scanned += len(chain)
             if len(chain) < 2:
-                # one version: either live, or the tombstone every chain needs
                 continue
-            # Walk from the head and stop at the first version that has to stay.
-            # The first version of a chain is removable exactly like any other;
-            # the only thing that makes it special is that the index points at
-            # it. So compute the new head as "the first survivor", not as
-            # "the next one" -- the next one is frequently dead too, and
-            # pointing the index at a just-killed slot is how the key silently
-            # disappears (G4: chain 6 -> 0, value None).
             n = len(chain)
-            survivors = []
+            keep = []
+            dead = []
             for idx, (rid, v) in enumerate(chain):
-                if idx == n - 1:                 # never reclaim the newest
-                    survivors.append(rid)
-                    continue
-                if v["xmax"] == 0:
-                    survivors.append(rid)
-                    continue
-                if v["xmax"] in self._active:
-                    survivors.append(rid)        # deleter still open
-                    continue
-                if horizon <= v["xmax"]:
-                    survivors.append(rid)        # an open snapshot wants it
-                    continue
+                if idx == n - 1:              # newest: never reclaim
+                    keep.append(rid)
+                elif v["xmax"] == 0 or v["xmax"] in self._active:
+                    keep.append(rid)
+                elif horizon <= v["xmax"]:    # an open snapshot wants it
+                    keep.append(rid)
+                else:
+                    dead.append(rid)
+            if not dead:
+                continue
+            # step 2: survivors point at the next survivor, or at nothing
+            for pos, rid in enumerate(keep):
+                nxt = keep[pos + 1] if pos + 1 < len(keep) else (NONE_PAGE, 0)
+                self._link(rid, nxt)
+            if keep[0] != head:
+                self.index.replace_value(kid, keep[0])
+                repointed += 1
+            # step 3: now the bytes are unreferenced
+            for rid in dead:
                 self.heap.kill(rid)
                 reclaimed_pages.add(rid[0])
                 freed += 1
-            if survivors and survivors[0] != head:
-                self.index.replace_value(kid, survivors[0])
-                repointed += 1
+                self.heap.free(rid)
         if freed:
-            # the pool holds the pages we just edited; flushing them through
-            # put() keeps the checkpoint's "everything is durable" claim true
             for pid in reclaimed_pages:
                 self.pool.put(pid, bytes(self.pool.get(pid)))
         return {"reclaimed": freed, "versions": scanned,
                 "heads_repointed": repointed, "horizon": horizon}
+
+    def _views(self):
+        """Every read view that can still return a row."""
+        return self._live_views
+
+    def close(self):
+        """Drop the store's lock and its file handles.
+
+        Needed explicitly rather than left to __del__: a test that reopens the
+        same path in one process would otherwise be refused by L13's lock, and
+        the refusal (two buffer pools on one file) is CORRECT -- the old handle
+        has to go first. `__del__` still runs it as a backstop, because a closed
+        file that is never unlocked looks permanently wedged to the next
+        process.
+        """
+        try:
+            if self.log is not None:
+                self.log.close()
+        except Exception:                                  # noqa: BLE001
+            pass
+        try:
+            self.store.close()
+        except Exception:                                  # noqa: BLE001
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def free_space(self):
+        """Bytes the heap can hand out without growing the file. Quoted as
+        "reusable" rather than "free": the byte regions are known, the leftover
+        fragments inside them are not tracked."""
+        total = 0
+        for pid in range(self.heap._start, self.store.npages()):
+            page = self.heap._page(pid)
+            for _off, ln, _slot in page.reusable():
+                total += ln
+            total += page.free()
+        return total
 
     def _views(self):
         """Every read view that can still return a row. Held here rather than in

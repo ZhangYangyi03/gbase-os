@@ -258,6 +258,78 @@ class BTree:
         return (up, npid)
 
     # ---------------------------------------------------------------- check
+    def delete(self, key):
+        """Remove one key. Returns True if it was there.
+
+        Deliberately NOT a merge-on-underflow tree. The reason is in the file
+        format: a leaf whose keys fall below half stays a leaf, and the only
+        repair done is the one correctness demands -- the SEPARATOR in the
+        parent must stop naming the deleted key, because a separator that no
+        longer exists sends later searches to the wrong leaf.
+
+        Two things follow, and both are stated rather than hidden:
+
+          * no merge means a tree that has lost most of its keys keeps its
+            pages. Space comes back only through L10's region reuse, not by
+            collapsing empty pages. A merge would need a parent pointer or a
+            path stack and a rebalance rule, and with no concurrency control on
+            the index that is a large amount of new surface for no gain here.
+          * the separator repair is a real fix, not a formality. `search()`
+            descends by comparing against separators; if a leaf's first key is
+            deleted and the separator still says it exists, every lookup of
+            that key lands in the right leaf and finds nothing (correct), but a
+            lookup of the key BETWEEN the old and new separator lands in the
+            wrong leaf (a wrong answer, silently).
+        """
+        pid, node = self._descend(key)
+        i = bisect.bisect_left(node.keys, key)
+        if i >= len(node.keys) or node.keys[i] != key:
+            return False
+        del node.keys[i]
+        del node.vals[i]
+        self._put(pid, node)
+        if i == 0 or not node.keys:
+            self._repair_separators(pid, node)
+        return True
+
+    def _repair_separators(self, pid, node):
+        """Walk up from a leaf whose FIRST key changed and fix the separator.
+
+        There are no parent pointers, so the path is re-found by searching for
+        the old separator. That is O(depth) per delete and it is the price of
+        not carrying a parent field in the page format.
+        """
+        new_first = node.keys[0] if node.keys else None
+        cur = self.root
+        path = []
+        while True:
+            n = self._get(cur)
+            if n.kind == LEAF:
+                break
+            j = bisect.bisect_right(n.keys, pid)
+            path.append((cur, n, j))
+            cur = n.leftmost if j == 0 else n.vals[j - 1]
+        # the last path entry is the parent of pid; its child index is where pid
+        # appears in (leftmost, *vals)
+        if not path:
+            return                                   # pid is the root leaf
+        par_pid, par, j = path[-1]
+        child_ids = [par.leftmost] + list(par.vals)
+        try:
+            ci = child_ids.index(pid)
+        except ValueError:
+            return
+        changed = False
+        if ci > 0 and new_first is not None:
+            if par.keys[ci - 1] != new_first:
+                par.keys[ci - 1] = new_first
+                changed = True
+        elif ci == 0 and new_first is not None and par.keys:
+            pass                                     # leftmost has no separator
+        if changed:
+            self._put(par_pid, par)
+            self._repair_separators(par_pid, par)
+
     def check(self):
         """Return a list of invariant violations; empty means clean."""
         bad = []

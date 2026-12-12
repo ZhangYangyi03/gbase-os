@@ -25,6 +25,7 @@ print("final verify:", e.verify()[:3] or "clean")
 # fsync before reopening. Reading an unflushed page is not a durability test,
 # it is a race against the OS writeback thread, and it fails intermittently.
 e.store.sync()
+e.store.close()                  # L13: the lock has to be dropped before reopening
 e2 = Engine(path)
 print("reopen verify:", e2.verify()[:3] or "clean")
 print("reopen scan count", sum(1 for _ in e2.scan()), "k00042", e2.get("k00042"))

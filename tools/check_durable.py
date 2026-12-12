@@ -99,6 +99,7 @@ def e3_snapshot_across_restart():
     still = e.get(old, "s")
     e.commit(old)
     e.store.sync()
+    e.close()
     e2 = MVCCEngine(path)
     t3 = e2.begin(); now = e2.get(t3, "s"); e2.commit(t3)
     claim("E3 snapshot", still == 1 and now == 2,
@@ -112,7 +113,7 @@ def e4_chain_on_disk():
     for i in range(1, 7):
         t = e.begin(); e.put(t, "c", i); e.commit(t)
     bad1 = check_consistency(e)
-    e.store.sync(); e.log.close()
+    e.store.sync(); e.close()
     e2 = MVCCEngine(path)
     t = e2.begin(); v = e2.get(t, "c"); e2.commit(t)
     bad2 = check_consistency(e2)
