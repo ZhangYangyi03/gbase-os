@@ -6,6 +6,9 @@ Scope is stated first because a parser with no bound is a project:
     INSERT INTO name VALUES k, v [, k, v ...]
     SELECT * FROM name
     SELECT v FROM name WHERE k = <int>
+    SELECT a.k, b.v FROM a JOIN b ON a.k = b.k
+    ... ORDER BY <output column> [DESC] LIMIT <int>
+    ... COUNT(*)
     DELETE FROM name WHERE k = <int>
     UPDATE name SET v = <int> WHERE k = <int>
     BEGIN / COMMIT / ROLLBACK
@@ -33,6 +36,7 @@ import os
 import re
 import struct
 
+from .executor import choose, run
 from .mvcc import (DeadlockError, LockConflict, MVCCEngine,
                    SerializationError)
 
@@ -47,7 +51,7 @@ TOKEN = re.compile(r"""
     | (?P<int>-?\d+)
     | (?P<name>[A-Za-z_][A-Za-z_0-9]*)
     | (?P<star>\*)
-    | (?P<punct>[(),;=<>])
+    | (?P<punct>[(),;=<>.])
 """, re.VERBOSE)
 
 # Statement keywords, not every reserved word: the error message for an unknown
@@ -55,7 +59,9 @@ TOKEN = re.compile(r"""
 # start a statement with, which is wrong and sends the reader nowhere.
 STATEMENTS = {"create", "insert", "select", "delete", "update", "begin",
               "commit", "rollback", "checkpoint", "gc"}
-KEYWORDS = STATEMENTS | {"table", "into", "values", "from", "where", "set"}
+KEYWORDS = STATEMENTS | {"table", "into", "values", "from", "where", "set",
+                         "join", "on", "order", "by", "asc", "desc", "limit",
+                         "count"}
 
 
 def tokenize(text):
@@ -195,11 +201,23 @@ class Parser:
     def _select(self):
         self.expect("select")
         cols = ["*"]
+        agg = None
         kind, val, off = self.peek()
         if kind == "star":
             self.i += 1
+        elif kind == "name" and val.lower() == "count":
+            # COUNT(*) is the one aggregate that needs no accumulator table and
+            # no GROUP BY: it is the row count of whatever the FROM produced.
+            self.i += 1
+            self.expect_kind("punct", "(")
+            self.expect_kind("star", "*")
+            self.expect_kind("punct", ")")
+            agg = "count"
         elif kind == "name" and val.lower() != "from":
-            cols = [self.expect_kind("name", "a column name").lower()]
+            cols = [self._column_ref()]
+            while self.peek()[0] == "punct" and self.peek()[1] == ",":
+                self.i += 1
+                cols.append(self._column_ref())
         elif kind == "name":
             # "SELECT FROM t" was ACCEPTED: the column list was optional as soon
             # as the next word happened to be FROM, so the parser silently
@@ -208,12 +226,58 @@ class Parser:
             raise SQLError("SELECT needs a column list or * before FROM "
                            "(offset %d)" % off)
         self.expect("from")
-        table = self.expect_kind("name", "a table name").lower()
+        tables = [self.expect_kind("name", "a table name").lower()]
+        on = None
+        if self.at("join"):
+            self.expect("join")
+            tables.append(self.expect_kind("name", "a table name").lower())
+            self.expect("on")
+            on = self._join_on(len(tables) - 1)
+            if len(tables) > 2:
+                raise SQLError("only two tables per join")
         where = None
         if self.at("where"):
             self.expect("where")
             where = self._where_key()
-        return Statement("select", table=table, columns=cols, where=where)
+        order = None
+        if self.at("order"):
+            self.expect("order")
+            self.expect("by")
+            col = self._column_ref()
+            desc = False
+            if self.at("desc"):
+                self.expect("desc"); desc = True
+            elif self.at("asc"):
+                self.expect("asc")
+            order = (col, desc)
+        limit = None
+        if self.at("limit"):
+            self.expect("limit")
+            limit = self.expect_int()
+            if limit < 0:
+                raise SQLError("LIMIT must not be negative")
+        return Statement("select", tables=tables, columns=cols, where=where,
+                         on=on, order=order, limit=limit, agg=agg)
+
+    def _column_ref(self):
+        """"k" or "a.k". Returns the qualified form so two tables' k cannot be
+        confused for each other -- which is the entire failure mode of a join
+        that resolves column names by bare name."""
+        first = self.expect_kind("name", "a column name").lower()
+        if self.peek()[0] == "punct" and self.peek()[1] == ".":
+            self.i += 1
+            second = self.expect_kind("name", "a column name").lower()
+            return (first, second)
+        return (None, first)
+
+    def _join_on(self, right_idx):
+        left = self._column_ref()
+        kind, val, off = self.peek()
+        if kind != "punct" or val != "=":
+            raise SQLError("JOIN ON needs '=' (offset %d, found %r)" % (off, val))
+        self.i += 1
+        right = self._column_ref()
+        return (left, right, right_idx)
 
     def _delete(self):
         self.expect("delete")
@@ -278,6 +342,7 @@ class Session:
         self.eng = MVCCEngine(path, pool_capacity=pool_capacity)
         self.tx = None
         self.log = []
+        self.last_plan = None
 
     # ------------------------------------------------------------- transaction
     def _autobegin(self):
@@ -299,6 +364,9 @@ class Session:
         stmt = Parser(text).parse()
         if stmt is None:
             return None, []
+        # A stale plan printed under the next statement is worse than no plan:
+        # it reads as if GC had chosen a join algorithm.
+        self.last_plan = None
         self.log.append(stmt.kind)
         handler = getattr(self, "_do_" + stmt.kind)
         own = False
@@ -368,20 +436,123 @@ class Session:
         return ["k", "v"], rows
 
     def _do_select(self, s):
+        tables = s.tables
+        rows = self._scan_table(s, tables[0])
+        if s.on is not None:
+            rows = self._join(s, rows, tables)
         if s.where is not None:
-            col, k = s.where
-            if col not in ("k", "key"):
-                raise SQLError("no such column %r; this table has k and v" % col)
-            v = self.eng.get(self.tx, self._key(s.table, k))
-            return ["k", "v"], ([] if v is None else [{"k": k, "v": v}])
-        prefix = self._key(s.table, None)
+            # _where_key returns a BARE column name, not a (table, name) pair:
+            # WHERE is evaluated after the join, where the ambiguity is already
+            # resolved into a single k column.
+            name, k = s.where
+            if name not in ("k", "key"):
+                raise SQLError("no such column %r; this table has k and v" % name)
+            rows = [r for r in rows if r["k"] == k]
+        if s.agg == "count":
+            return ["count"], [{"count": len(rows)}]
+        if s.order is not None:
+            colref, desc = s.order
+            key = self._colname(colref)
+            if rows and key not in rows[0]:
+                raise SQLError("ORDER BY %r is not an output column; available: %s"
+                               % (key, ", ".join(sorted(rows[0]))))
+            rows.sort(key=lambda r: (r.get(key) is None, r.get(key)),
+                      reverse=desc)
+        if s.limit is not None:
+            rows = rows[:s.limit]
+        return self._project(rows, s.columns)
+
+    def _scan_table(self, s, table):
+        prefix = self._key(table, None)
         out = []
         for key, value in self.eng.scan(self.tx):
             if not key.startswith(prefix):
                 continue
             out.append({"k": int(key[len(prefix):]), "v": value})
         out.sort(key=lambda r: r["k"])
-        return ["k", "v"], out
+        return out
+
+    def _join(self, s, left_rows, tables):
+        """Run the join through the L2 cost model, then apply the projection.
+
+        The model is asked with the true sizes and the sortedness of what it is
+        about to be handed, and the plan it names is the plan that runs -- so a
+        wrong plan shows up as a wrong PLAN, never as a wrong ANSWER. This was
+        built to be measured (tools/bench_l2.py), and reusing it here means the
+        SQL layer inherits that measurement instead of re-deciding by habit.
+        """
+        left_tab, right_tab = tables[0], tables[1]
+        (ltab, lcol), (rtab, rcol), _ri = s.on
+        ltab = ltab or left_tab
+        rtab = rtab or right_tab
+        if (ltab, lcol) not in [(left_tab, "k"), (right_tab, "k")]:
+            raise SQLError("JOIN ON must name k on both sides, got %s.%s"
+                           % (ltab, lcol))
+        if (rtab, rcol) not in [(left_tab, "k"), (right_tab, "k")]:
+            raise SQLError("JOIN ON must name k on both sides, got %s.%s"
+                           % (rtab, rcol))
+        if ltab == rtab:
+            raise SQLError("JOIN ON refers to the same table twice")
+        # The plan's left side is whichever table the ON clause names first, so
+        # the projected bare `k` belongs to the table the FROM clause named
+        # first. Both orders are legal; the projection rule is what has to be
+        # fixed, not the order.
+        if ltab == left_tab:
+            lt_rows, rt_rows = left_rows, self._scan_table(s, right_tab)
+        else:
+            lt_rows, rt_rows = self._scan_table(s, right_tab), left_rows
+        algo, cost, all_costs = choose(len(lt_rows), len(rt_rows),
+                                       left_sorted=True, right_sorted=True,
+                                       card=len(lt_rows))
+        self.last_plan = {"algo": algo, "cost": round(cost, 1),
+                          "candidates": {k: round(v, 1)
+                                         for k, v in all_costs.items()},
+                          "left": len(lt_rows), "right": len(rt_rows)}
+        pairs = run(algo, lt_rows, rt_rows, "k", "k")
+        out = []
+        for a, b in pairs:
+            # The row carries the OUTER side's k under the bare name, so
+            # `SELECT *` after a join means the same thing it means without
+            # one. Both sides are also kept under their REAL table names --
+            # hard-coding "a.k"/"b.k" made `users.k` fail on the very demo it
+            # was written for, which is the shortest possible proof that an
+            # alias is not a name.
+            row = {"k": a["k"], "v": a["v"]}
+            for tab, side in ((ltab, a), (rtab, b)):
+                row["%s.k" % tab] = side["k"]
+                row["%s.v" % tab] = side["v"]
+            out.append(row)
+        return out
+
+    @staticmethod
+    def _colname(colref):
+        tab, name = colref
+        return name if tab is None else "%s.%s" % (tab, name)
+
+    def _project(self, rows, columns):
+        """Narrow each row to what was asked for, and refuse a column that is
+        not there.
+
+        A projection that silently yields None for a misspelt column is how a
+        typo becomes a NULL in somebody's report. On a join the unqualified name
+        is genuinely ambiguous -- both sides have k and v -- so a bare `k` after
+        a JOIN takes the LEFT table's k and the caller can always write `b.k`.
+        That rule is stated here because the alternative, refusing every
+        unqualified name, makes the common single-table case unreadable.
+        """
+        if not rows:
+            names = ["k", "v"] if columns == ["*"] else \
+                    [self._colname(c) for c in columns]
+            return names, []
+        if columns == ["*"]:
+            keep = [c for c in ("k", "v") if c in rows[0]]
+            return keep, [{c: r.get(c) for c in keep} for r in rows]
+        names = [self._colname(c) for c in columns]
+        missing = [n for n in names if n not in rows[0]]
+        if missing:
+            raise SQLError("no such column %s; available: %s"
+                           % (", ".join(missing), ", ".join(sorted(rows[0]))))
+        return names, [{n: r[n] for n in names} for r in rows]
 
     def _do_delete(self, s):
         col, k = s.where

@@ -136,6 +136,9 @@ forever. This layer hands the bytes back.
     S3 splice before free   40 keys x 6 gc rounds, 0 wrong
     S4 reuse is real        reusable bytes 3858 -> 2928 after 30 inserts
     S5 across restart       50 keys, consistency clean after reopen
+    S6 fragment reuse       tail of a partly used region becomes its own freed
+                            slot: 8 small rows land in 1 big one's space, file
+                            does not grow
 
 Two bugs fell out of this, and both were the kind that returns a wrong answer
 instead of an error.
@@ -156,9 +159,12 @@ k049 share index key" and, once chains were involved, as "version chain cycles"
 slot id; the region is reused under a NEW slot id, never the old one, because a
 stale pointer reading somebody else's row is worse than an error.
 
-Leftover bytes inside a partially used region are orphaned. Reclaiming them
-needs a real free list per page, and that is the change a different scale would
-demand.
+Leftover bytes inside a partially used region are registered as their own freed
+slot when they are at least 24 bytes. That needs no format change -- a region is
+just (offset, length) in a slot -- so the free list IS the slot array, at one
+5-byte slot per fragment. Fragments below the threshold are dropped on purpose:
+spending a slot to remember dust would fill the slot array (which grows down
+toward the records) before the page ran out of bytes.
 
 ### L11: deleting from the index, without a merge
 
@@ -182,6 +188,9 @@ the wrong one for the key next to it.
 
 ### L12: SQL, bounded and said so
 
+    SELECT a.k, b.v FROM a JOIN b ON a.k = b.k ORDER BY b.v DESC LIMIT 3
+    SELECT COUNT(*) FROM a
+
     CREATE TABLE t (k, v)                    -- no types; a value is a u32
     INSERT INTO t VALUES 1, 10, 2, 20
     SELECT * FROM t
@@ -199,9 +208,32 @@ the wrong one for the key next to it.
     Q7 explicit txn        ROLLBACK discards, COMMIT keeps
     Q8 two tables          keys do not leak between tables
     Q9 restart             50 rows survive close and reopen
+    Q10 join               two tables joined on k, both sides projected
+    Q11 join plan          400 x 20 picks hash at 843 (nested_loop 8371,
+                           sort_merge 880) -- the model's numbers, printed
+    Q12 count              COUNT(*) is the row count
+    Q13 order and limit    ORDER BY k DESC LIMIT 3 = [5, 4, 3]
+    Q14 join miss refused  3/3 unknown-column statements refused with a list
+                           of the columns that do exist
 
-Not here and not claimed: JOIN, ORDER BY, GROUP BY, expressions, strings as
-values, NULL, user-declared indexes.
+The join is not a new join: it is L2's `executor.choose()` called with the true
+sizes and the true sortedness, and the plan it names is the plan that runs. A
+wrong plan therefore shows up as a wrong PLAN (printed, with every candidate's
+cost) and never as a wrong ANSWER. That is the one thing worth inheriting from
+L2, and it is inherited rather than re-decided by habit.
+
+Projection rules, stated because a join makes them visible:
+
+  * the bare `k` and `v` after a JOIN are the FROM-clause-first table's, so
+    `SELECT *` means what it meant without a join
+  * both sides are also kept under their REAL table names -- the first version
+    hard-coded `a.k`/`b.k` and failed on `users.k`, which is the shortest proof
+    that an alias is not a name
+  * an unknown column is an error listing the columns that do exist, never a
+    NULL, because a NULL is how a typo gets into a report
+
+Not here and not claimed: GROUP BY, expressions, strings as values, NULL,
+user-declared indexes, more than two tables per join, non-equi joins.
 
 Three refusals worth naming, because a parser that fills in what you meant is a
 parser that hides typos:

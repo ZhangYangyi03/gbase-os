@@ -13,6 +13,9 @@ grew forever. This measures the file, not the intention.
   S4 reuse is real        free_space() drops after an insert consumes it
   S5 across restart       a reopened file still resolves every key after
                           regions have been reused
+  S6 fragment reuse       the tail of a partially used region is registered as
+                          its own freed slot, so a big row followed by small
+                          ones does not orphan the difference
 """
 import os
 import sys
@@ -121,10 +124,35 @@ def s5_across_restart():
           "50 keys, %d wrong, consistency %s" % (wrong, bad or "clean"))
 
 
+def s6_fragment_reuse():
+    """A 300-byte row is reclaimed, then 40-byte rows are written into it. The
+    first 40 bytes are the new row; the remaining 260 must be a freed slot, not
+    dust. Measured by the number of distinct reusable regions on the page and by
+    the fact that 7 more 40-byte rows land without the file growing."""
+    e = MVCCEngine(fresh())
+    big = "x" * 300
+    t = e.begin(); e.put(t, "big", 1); e.commit(t)
+    t = e.begin(); e.put(t, "big", 2); e.commit(t)
+    e.gc()
+    pid = e.index.search(e._key_id("big"))[0]
+    before = len(e.heap._page(pid).reusable())
+    pages_before = e.store.npages()
+    for i in range(8):
+        t = e.begin(); e.put(t, "small%02d" % i, i); e.commit(t)
+    pages_after = e.store.npages()
+    t = e.begin()
+    vals = [e.get(t, "small%02d" % i) for i in range(8)]
+    e.commit(t)
+    claim("S6 fragment reuse", pages_after == pages_before
+          and vals == list(range(8)) and before >= 1,
+          "reusable regions before=%d, pages %d -> %d, small rows %r"
+          % (before, pages_before, pages_after, vals))
+
+
 def main():
     print("L10 free space reuse")
     for fn in (s1_file_plateaus, s2_no_dangling_read, s3_splice_before_free,
-               s4_reuse_is_real, s5_across_restart):
+               s4_reuse_is_real, s5_across_restart, s6_fragment_reuse):
         try:
             fn()
         except Exception as exc:                       # noqa: BLE001

@@ -42,6 +42,10 @@ from .pager import BODY
 HDR = struct.Struct("<HHH")
 SLOT = struct.Struct("<HHB")
 DEAD, LIVE, FREED = 0, 1, 2
+# A fragment smaller than this is not worth a 5-byte slot to remember. Chosen
+# against the record header MVCC writes (a handful of u32s), not against the
+# page size: a fragment that cannot hold a row is not free space, it is dust.
+MIN_FRAGMENT = 24
 
 
 class SlottedPage:
@@ -161,6 +165,20 @@ class SlottedPage:
         self._set_slot(slot, off, 0, FREED)      # consumed: no longer reusable
         self._set_slot(n, off, len(rec), LIVE)
         HDR.pack_into(self.buf, 0, n + 1, self._free_end(), self.live() + 1)
+        # The tail of a partially used region is registered as its OWN freed
+        # slot instead of being orphaned. No format change is needed for this --
+        # a region is just (offset, length) in a slot -- so the free list is
+        # the slot array itself, and it costs one 5-byte slot per fragment.
+        #
+        # The condition matters: registering a fragment smaller than the
+        # smallest useful record would spend a slot to store nothing, and the
+        # slot array grows down toward the records, so a page full of dust
+        # fragments would run out of slot space before it ran out of bytes.
+        tail = ln - len(rec)
+        if tail >= MIN_FRAGMENT and self.free() >= SLOT.size:
+            t = self.nslots()
+            self._set_slot(t, off + len(rec), tail, FREED)
+            HDR.pack_into(self.buf, 0, t + 1, self._free_end(), self.live())
         return n
 
     def free_bytes(self):

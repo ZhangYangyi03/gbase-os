@@ -13,6 +13,12 @@ data.
   Q7 explicit txn         BEGIN/ROLLBACK discards, BEGIN/COMMIT keeps
   Q8 two tables           keys do not leak between tables
   Q9 restart              rows survive close and reopen through the Session
+  Q10 join               two tables joined on k, both sides projected
+  Q11 join plan           the plan the cost model names is the plan that runs,
+                         and every candidate cost is reported
+  Q12 count              COUNT(*) is the row count, not a column sum
+  Q13 order and limit    ORDER BY ... DESC LIMIT n returns the top n, sorted
+  Q14 join miss refused  a column that is not there is an error, not a NULL
 """
 import os
 import sys
@@ -138,11 +144,72 @@ def q9_restart():
           % (len(rows), ok))
 
 
+def q10_join():
+    s = Session(fresh())
+    s.execute("INSERT INTO a VALUES 1, 10, 2, 20, 3, 30")
+    s.execute("INSERT INTO b VALUES 2, 200, 3, 300, 4, 400")
+    cols, rows = s.execute("SELECT a.k, b.v FROM a JOIN b ON a.k = b.k")
+    got = [(r["a.k"], r["b.v"]) for r in rows]
+    claim("Q10 join", got == [(2, 200), (3, 300)], "joined %r" % (got,))
+
+
+def q11_join_plan():
+    s = Session(fresh())
+    big = []
+    for i in range(400):
+        big.append("%d, %d" % (i, i))
+    s.execute("INSERT INTO a VALUES " + ", ".join(big))
+    small = ", ".join("%d, %d" % (i, i * 2) for i in range(0, 400, 20))
+    s.execute("INSERT INTO b VALUES " + small)
+    s.execute("SELECT a.k, b.v FROM a JOIN b ON a.k = b.k")
+    plan = getattr(s, "last_plan", None)
+    ok = (plan is not None and plan["algo"] in ("hash", "sort_merge",
+                                                "nested_loop")
+          and len(plan["candidates"]) == 3
+          and plan["cost"] == min(plan["candidates"].values()))
+    claim("Q11 join plan", ok,
+          "400 x 20 -> %s at %s, candidates %s"
+          % (plan and plan["algo"], plan and plan["cost"],
+             plan and plan["candidates"]))
+
+
+def q12_count():
+    s = Session(fresh())
+    s.execute("INSERT INTO a VALUES 1, 10, 2, 20, 3, 30")
+    cols, rows = s.execute("SELECT COUNT(*) FROM a")
+    claim("Q12 count", rows[0]["count"] == 3, "count=%r" % (rows[0]["count"],))
+
+
+def q13_order_limit():
+    s = Session(fresh())
+    s.execute("INSERT INTO a VALUES 1, 10, 2, 20, 3, 30, 4, 40, 5, 50")
+    cols, rows = s.execute("SELECT * FROM a ORDER BY k DESC LIMIT 3")
+    got = [r["k"] for r in rows]
+    claim("Q13 order and limit", got == [5, 4, 3], "top 3 desc = %r" % (got,))
+
+
+def q14_join_miss_refused():
+    s = Session(fresh())
+    s.execute("INSERT INTO a VALUES 1, 10")
+    s.execute("INSERT INTO b VALUES 1, 100")
+    refused = 0
+    for bad in ("SELECT nope FROM a",
+                "SELECT a.zzz FROM a JOIN b ON a.k = b.k",
+                "SELECT * FROM a ORDER BY kk"):
+        try:
+            s.execute(bad)
+        except SQLError:
+            refused += 1
+    claim("Q14 join miss refused", refused == 3,
+          "%d/3 unknown-column statements refused" % refused)
+
+
 def main():
     print("L12 sql")
     for fn in (q1_insert_scan, q2_point_lookup, q3_update, q4_delete,
                q5_syntax_refused, q6_autocommit_abort, q7_explicit_txn,
-               q8_two_tables, q9_restart):
+               q8_two_tables, q9_restart, q10_join, q11_join_plan, q12_count,
+               q13_order_limit, q14_join_miss_refused):
         try:
             fn()
         except Exception as exc:                       # noqa: BLE001

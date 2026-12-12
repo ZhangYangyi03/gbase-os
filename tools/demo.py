@@ -25,6 +25,11 @@ SCRIPT = [
     ("INSERT INTO users VALUES 9, 900", "visible to this transaction only"),
     ("ROLLBACK", "and now it is not"),
     ("SELECT * FROM users", "unchanged"),
+    ("INSERT INTO orders VALUES 1, 111, 2, 222", "a second table"),
+    ("SELECT users.k, orders.v FROM users JOIN orders ON users.k = orders.k",
+     "a join -- the L2 cost model picks the algorithm and prints it"),
+    ("SELECT COUNT(*) FROM users", "row count"),
+    ("SELECT * FROM users ORDER BY k DESC LIMIT 2", "the top two, newest first"),
     ("GC", "reclaim dead versions"),
     ("CHECKPOINT", "make the data file durable and cut the redo log"),
 ]
@@ -51,6 +56,10 @@ def run_script():
             print("  " + " ".join("%8s" % c for c in cols))
             for r in rows:
                 print("  " + " ".join("%8s" % r.get(c, "") for c in cols))
+        plan = getattr(s, "last_plan", None)
+        if plan is not None:
+            print("  plan: %s at %.0f (candidates %s)"
+                  % (plan["algo"], plan["cost"], plan["candidates"]))
         print()
     # a second writer, in the same process, against a live transaction
     print("gbos> -- two writers on one row")
